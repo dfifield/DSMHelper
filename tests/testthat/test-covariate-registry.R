@@ -234,3 +234,19 @@ test_that("build.covariate.rasters() writes study-area copies and plots, static 
   d <- terra::rast(file.path(study.dir, "depth.tif"))
   expect_true(terra::compareGeom(d, genpredrast, stopOnError = FALSE))
 })
+
+test_that("dynamic.env.covar.names() returns only in_dsm rows, and every row for a pre-#185 table (0.56.0)", {
+  old <- if (exists("env_covar_spec", envir = globalenv())) get("env_covar_spec", envir = globalenv()) else NULL
+  on.exit(if (is.null(old)) rm("env_covar_spec", envir = globalenv()) else assign("env_covar_spec", old, envir = globalenv()))
+  # The registry with a covariate not yet in any formula: chl must not be
+  # averaged into the seasonal grid (old grids have no chl.1 ... chl.12).
+  assign("env_covar_spec", rbind(spec.row(var_name = "depth"),
+                                 spec.row(var_name = "sst", var_type = "dynamic"),
+                                 spec.row(var_name = "chl", var_type = "dynamic", in_dsm = FALSE)),
+         envir = globalenv())
+  expect_identical(dynamic.env.covar.names(), c("sst", "sst.g"))
+  # The table as it was before #185 (no in_dsm column): every dynamic row.
+  assign("env_covar_spec", tibble::tibble(var_name = c("depth", "sst"), var_type = c("static", "dynamic"),
+                                          do_gradient = c(TRUE, TRUE)), envir = globalenv())
+  expect_identical(dynamic.env.covar.names(), c("sst", "sst.g"))
+})
