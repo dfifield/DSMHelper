@@ -4077,13 +4077,24 @@ reclassify.project.save <- function(r, class.arg, to, filename){
 #' Return names of dynamic environmental covariates (and their gradients)
 #'
 #' Reads the project-global \code{env_covar_spec} table and returns the names
-#' of all dynamic variables, appending \code{".g"} suffixes for any that have
-#' gradients enabled.
+#' of the dynamic variables the models use, appending \code{".g"} suffixes for
+#' any that have gradients enabled.
+#'
+#' \strong{Only rows with \code{in_dsm = TRUE}} (0.56.0, #185), when the
+#' registry has that column. \code{create.seasonal.predgrid()} averages each
+#' name returned here from the prediction grid's monthly columns
+#' (\code{<name>.1} ... \code{<name>.12}), so a covariate added to the
+#' registry but not yet in any formula (chl, sla, eke) would otherwise make
+#' every prediction grid built before it was added fail, and would carry NA
+#' winter chl into grids that do have it, for nothing. A registry without
+#' \code{in_dsm} (before #185) keeps every dynamic row, as before.
 #'
 #' @return Character vector of dynamic covariate names.
 #' @export
 dynamic.env.covar.names <- function(){
   dyn_vars <- dplyr::filter(env_covar_spec, var_type == "dynamic")
+  if ("in_dsm" %in% names(dyn_vars))
+    dyn_vars <- dyn_vars[dyn_vars$in_dsm, , drop = FALSE]
   grads <- dyn_vars$var_name[dyn_vars$do_gradient]
   if (length(grads) > 0)
     c(dyn_vars$var_name, paste0(grads, ".g"))
