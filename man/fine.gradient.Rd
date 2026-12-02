@@ -4,7 +4,15 @@
 \alias{fine.gradient}
 \title{Covariate and gradient on the analysis grid, differentiated at fine scale}
 \usage{
-fine.gradient(src, coarse, coarse.km, mid.lat, clamp.lower = NULL, fill = TRUE)
+fine.gradient(
+  src,
+  coarse,
+  coarse.km,
+  mid.lat,
+  clamp.lower = NULL,
+  fill = TRUE,
+  gradient = TRUE
+)
 }
 \arguments{
 \item{src}{SpatRaster at source resolution, any CRS.}
@@ -23,9 +31,15 @@ clamped, so the returned depth kept land elevations as negative depths.}
 
 \item{fill}{logical(1). Whether to NA-fill before differentiating. FALSE for
 covariates with no gaps.}
+
+\item{gradient}{logical(1). \code{FALSE} skips the gradient and only projects,
+clamps and reduces the covariate, returning \code{grad = NULL} (0.54.0, #185:
+a registry covariate with \code{do_gradient = FALSE}, e.g. EKE). \code{TRUE}, the
+default, is the behaviour before 0.54.0.}
 }
 \value{
-list with \code{covar} and \code{grad}, both SpatRasters on \code{coarse}.
+list with \code{covar} and \code{grad}, both SpatRasters on \code{coarse} (\code{grad}
+is \code{NULL} when \code{gradient = FALSE}).
 }
 \description{
 Projects \code{src} onto a fine grid nested inside \code{coarse}, optionally fills NA
