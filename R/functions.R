@@ -1874,6 +1874,13 @@ save.ddf.specs <- function(df.mod.specs, species) {
 #' @param parallel If \code{TRUE}, use parallel processing.
 #' @param nCores Number of cores for parallel processing.
 #' @param do.eda If \code{TRUE}, produce EDA plots.
+#' @param min.n Candidate fitting only: the fewest detections a distance
+#'   ddftype needs before its candidates are fitted (the project's
+#'   \code{SMALL_DDF_DATA_LIMIT}). With fewer, nothing is fitted; a marker
+#'   file (\code{\link{ddf.too.few}}) records the count instead, and the
+#'   ddftype gets a strip ddf. \code{NULL} (the default) fits every ddftype,
+#'   as before. The count is taken before truncation, so a ddftype just over
+#'   the limit can still have fewer detections inside the truncation distance.
 #' @param ... Additional arguments passed to \code{\link{do.det.fcn}}.
 #' @return Updated \code{df.spec} with \code{fitted.model},
 #'   \code{fitted.distdata}, and \code{ddftype} added when
@@ -1888,7 +1895,9 @@ do.det.fcn.spec <- function(df.spec,
                             parallel,
                             nCores,
                             do.eda,
+                            min.n = NULL,
                             ...) {
+  checkmate::assert_count(min.n, null.ok = TRUE)
 
   dataset <- get.dataset(df.spec.nm)
   platform_class <- get.platform.class(df.spec.nm)
@@ -1991,6 +2000,30 @@ do.det.fcn.spec <- function(df.spec,
       suffix = plot_title_suffix)
   }
 
+
+  # Too few detections to fit anything (SMALL_DDF_DATA_LIMIT, Atlantic-DSM
+  # #168). Candidate fitting only, and only for distance ddftypes: an _N
+  # ddftype never fits candidates, and a final fit does what 01.02 chose
+  # (strip, which 01.02 requires for such a ddftype). Without this every
+  # candidate is attempted: on Atl IMRP (2026-12-02) 10 aerial ddftypes with 0
+  # to 9 detections ran 46 fits each, all failing, and with very few
+  # detections the optimiser has also been seen never to finish. The marker
+  # file records the count, so the review page and 01.02 can tell "too few
+  # detections" from "every candidate failed". A later run with enough
+  # detections removes it.
+  marker <- file.path(folder, TOO_FEW_DDF_FILE)
+  if (!do.final.only && dist_type == "D" && !is.null(min.n)) {
+    if (nrow(distdata) < min.n) {
+      dir.create(folder, recursive = TRUE, showWarnings = FALSE)
+      writeLines(c(sprintf("n: %d", nrow(distdata)),
+                   sprintf("limit: %d", min.n),
+                   paste("written:", format(Sys.time(), "%Y-%m-%d %H:%M"))), marker)
+      message(sprintf("do.det.fcn.spec: %s %s has %d detection(s), fewer than %d: no candidates fitted (strip).",
+                      species, df.spec.nm, nrow(distdata), min.n))
+      return(df.spec)
+    }
+    if (file.exists(marker)) file.remove(marker)
+  }
 
   # Only need to call do.det.fcn() if we're doing final ddfs (no matter if strip
   # trnasect or normal), OR we're doing all possible ddfs and dist_type is "D".
@@ -12998,10 +13031,21 @@ collect.ddf.candidates <- function(results.dir, df.mod.list, p.low = 0.15) {
   checkmate::assert_number(p.low, lower = 0, upper = 1)
 
   rows <- list()
+  too.few <- list()   # ddftypes skipped for too few detections, one data frame each
   for (species in names(df.mod.list)) {
     for (ddftype in grep("_D$", names(df.mod.list[[species]]), value = TRUE)) {
       folder <- file.path(results.dir, species, paste("DF Summaries", ddftype, sep = "_"))
       if (!dir.exists(folder)) next
+      # A ddftype with too few detections to fit (do.det.fcn.spec(min.n =)):
+      # report it, and ignore any candidate files left from an earlier run
+      # (with cleanFolder FALSE they stay in the folder, and they would make
+      # the ddftype look fitted).
+      n.few <- ddf.too.few(results.dir, species, ddftype)
+      if (!is.na(n.few)) {
+        too.few[[length(too.few) + 1]] <- data.frame(species = species, ddftype = ddftype,
+                                                     n = n.few, stringsAsFactors = FALSE)
+        next
+      }
       txts <- list.files(folder, pattern = "^AIC_.*[.]txt$", full.names = TRUE)
       for (txt in txts)
         rows[[length(rows) + 1]] <- .review.one.candidate(txt, species, ddftype, p.low)
@@ -13016,7 +13060,13 @@ collect.ddf.candidates <- function(results.dir, df.mod.list, p.low = 0.15) {
   }
   if (!length(rows))
     stop("collect.ddf.candidates: no candidate files under ", results.dir)
-  dplyr::bind_rows(rows) %>%
+  out <- dplyr::bind_rows(rows)
+  # If no candidate anywhere was fitted (only failed_model files), the
+  # statistics columns don't exist and the BIC line below would error. Add
+  # them as NA: every row is then a failed candidate with no statistics.
+  for (col in c("AIC", "n_par", "n"))
+    if (!col %in% names(out)) out[[col]] <- NA_real_
+  out <- out %>%
     dplyr::group_by(species, ddftype) %>%
     # BIC = AIC + n_par * (log(n) - 2): a penalty of log(n) per parameter
     # (about 8.5 at n = 5,000) instead of AIC's 2. A model that wins on both is
@@ -13027,7 +13077,52 @@ collect.ddf.candidates <- function(results.dir, df.mod.list, p.low = 0.15) {
                   rank = rank(AIC, na.last = "keep", ties.method = "min")) %>%
     dplyr::ungroup() %>%
     dplyr::arrange(species, ddftype, failed, AIC)
+  # The ddftypes with too few detections, as an attribute so the table's rows
+  # stay one per candidate: species, ddftype (with its ECSAS_ prefix) and n.
+  attr(out, "too_few") <- if (length(too.few)) do.call(rbind, too.few) else
+    data.frame(species = character(0), ddftype = character(0), n = integer(0))
+  out
 }
+
+#' Detections count of a ddftype skipped for having too few to fit
+#'
+#' \code{\link{do.det.fcn.spec}} with \code{min.n} set writes a marker file
+#' in a distance ddftype's candidate folder when it has fewer detections than
+#' that, instead of fitting candidates. This reads it.
+#'
+#' @param results.dir The SubProject's results folder (\code{ResultsDir}).
+#' @param species Species code.
+#' @param ddftype Distance ddftype name, with or without its \code{ECSAS_}
+#'   prefix (e.g. \code{"ECSAS_Aerial_W_D"} or \code{"Aerial_W_D"}).
+#' @return The number of detections recorded in the marker (an integer), or
+#'   \code{NA} when there is no marker, i.e. the ddftype was fitted (or not
+#'   yet run).
+#' @examples
+#' d <- tempfile(); dir.create(file.path(d, "ATPU", "DF Summaries_ECSAS_Aerial_W_D"), recursive = TRUE)
+#' writeLines(c("n: 1", "limit: 20"), file.path(d, "ATPU", "DF Summaries_ECSAS_Aerial_W_D", "too_few_detections.txt"))
+#' ddf.too.few(d, "ATPU", "Aerial_W_D")   # 1
+#' ddf.too.few(d, "ATPU", "Ship_W_D")     # NA
+#' @export
+ddf.too.few <- function(results.dir, species, ddftype) {
+  checkmate::assert_string(results.dir)
+  checkmate::assert_string(species)
+  checkmate::assert_string(ddftype)
+  # the folder name always carries the ECSAS_ prefix
+  dt <- if (grepl("^ECSAS_", ddftype)) ddftype else paste0("ECSAS_", ddftype)
+  f <- file.path(results.dir, species, paste("DF Summaries", dt, sep = "_"), TOO_FEW_DDF_FILE)
+  if (!file.exists(f)) return(NA_integer_)
+  # the "n: <count>" line; a marker without one counts as 0 rather than
+  # being mistaken for a fitted ddftype
+  n.line <- grep("^n: ", readLines(f, warn = FALSE), value = TRUE)
+  if (!length(n.line)) return(0L)
+  as.integer(sub("^n: ", "", n.line[1]))
+}
+
+# Name of the marker file do.det.fcn.spec() writes in a candidate folder when
+# the ddftype has too few detections to fit (min.n). Not "AIC_..." or
+# "failed_model_...", so neither do.ds() nor collect.ddf.candidates() reads it
+# as a candidate.
+TOO_FEW_DDF_FILE <- "too_few_detections.txt"
 
 # ddf.choices form (key, formula, adj) of a candidate label: the inverse of
 # create.model.name().

@@ -14,6 +14,7 @@ do.det.fcn.spec(
   parallel,
   nCores,
   do.eda,
+  min.n = NULL,
   ...
 )
 }
@@ -37,6 +38,14 @@ in \code{df.spec}.}
 \item{nCores}{Number of cores for parallel processing.}
 
 \item{do.eda}{If \code{TRUE}, produce EDA plots.}
+
+\item{min.n}{Candidate fitting only: the fewest detections a distance
+ddftype needs before its candidates are fitted (the project's
+\code{SMALL_DDF_DATA_LIMIT}). With fewer, nothing is fitted; a marker
+file (\code{\link{ddf.too.few}}) records the count instead, and the
+ddftype gets a strip ddf. \code{NULL} (the default) fits every ddftype,
+as before. The count is taken before truncation, so a ddftype just over
+the limit can still have fewer detections inside the truncation distance.}
 
 \item{...}{Additional arguments passed to \code{\link{do.det.fcn}}.}
 }
