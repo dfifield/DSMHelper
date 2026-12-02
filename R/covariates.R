@@ -394,8 +394,12 @@ build.covariate.rasters <- function(spec, gradrast, genpredrast, coarse.km, mid.
   # One colour scale across all panels. terra::plot() stretches each panel to
   # its own range by default, so twelve monthly maps all look alike and the
   # seasonal swing - the thing that changes - is invisible.
-  plot.shared <- function(r, main = NULL)
-    if (make.plots) terra::plot(r, range = range(terra::minmax(r), finite = TRUE), main = main)
+  # No `main` argument: terra::plot() takes its panel titles from the layer
+  # names, and passing main = NULL makes it fail with "cannot replicate NULL
+  # to a non-zero length" (found on the first Atl IMRP acceptance run, after
+  # 2.5 h of building).
+  plot.shared <- function(r)
+    if (make.plots) terra::plot(r, range = range(terra::minmax(r), finite = TRUE))
 
   out <- list()
   for (i in seq_len(nrow(spec))) {

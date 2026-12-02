@@ -190,3 +190,47 @@ test_that("create.segdata() extracts and scales every registry covariate, static
   sc <- grep("\\.sc$", names(seg), value = TRUE)
   expect_identical(sc, c("depth.sc", "depth.g.sc", "x.sc", "y.sc", "chl.sc"))
 })
+
+test_that("build.covariate.rasters() writes study-area copies and plots, static and monthly (cache path)", {
+  # The cache path runs everything after the build itself - the study-area
+  # copies and the plots - from rasters already on the analysis grid. A plot
+  # call with main = NULL failed here on the first Atl IMRP acceptance run,
+  # 2.5 h in; this exercises the same calls on a 10 x 10 grid.
+  crs <- "EPSG:3347"
+  root <- file.path(tempdir(), paste0("build-test-", Sys.getpid()))
+  grid.dir <- file.path(root, "grid"); study.dir <- file.path(root, "study")
+  dir.create(file.path(grid.dir, "sst"), recursive = TRUE, showWarnings = FALSE)
+  dir.create(file.path(grid.dir, "Predgrid"), recursive = TRUE, showWarnings = FALSE)
+  on.exit(unlink(root, recursive = TRUE), add = TRUE)
+
+  gradrast <- terra::rast(nrows = 10, ncols = 10, xmin = 0, xmax = 1e5, ymin = 0, ymax = 1e5, crs = crs)
+  genpredrast <- terra::crop(gradrast, terra::ext(1e4, 9e4, 1e4, 9e4))
+  terra::values(genpredrast) <- 1
+  fill <- function(nm, k) { r <- terra::init(gradrast, "x") / 1e4 + k; names(r) <- nm; r }
+  w <- function(r, dir) terra::writeRaster(r, file.path(dir, paste0(names(r), ".tif")))
+  w(fill("depth", 0), grid.dir); w(fill("depth.g", 1), grid.dir)
+  for (d in c("2015-01-16", "2015-02-16")) {
+    w(fill(paste0("sst.", d), 2), file.path(grid.dir, "sst"))
+    w(fill(paste0("sst.g.", d), 3), file.path(grid.dir, "sst"))
+  }
+  for (m in 1:12) {
+    w(fill(paste0("sst.", m), m), file.path(grid.dir, "Predgrid"))
+    w(fill(paste0("sst.g.", m), m), file.path(grid.dir, "Predgrid"))
+  }
+  spec <- rbind(spec.row(var_name = "depth"), spec.row(var_name = "sst", var_type = "dynamic"))
+
+  grDevices::pdf(NULL); on.exit(grDevices::dev.off(), add = TRUE)
+  out <- suppressMessages(build.covariate.rasters(
+    spec, gradrast, genpredrast, coarse.km = 10, mid.lat = 47, inproj = "EPSG:4326",
+    grid.dir = grid.dir, study.dir = study.dir, raster.ext = ".tif",
+    use.cache = TRUE, isobath.m = 1000, margin.km = 100, make.plots = TRUE))
+
+  expect_identical(out$sst$dates, c("2015-01-16", "2015-02-16"))
+  expect_null(out$depth$dates)
+  # Study-area copies: same names, cropped to genpredrast.
+  expect_true(all(file.exists(file.path(study.dir, c("depth.tif", "depth.g.tif")))))
+  expect_true(all(file.exists(file.path(study.dir, "sst", c("sst.2015-01-16.tif", "sst.g.2015-02-16.tif")))))
+  expect_true(all(file.exists(file.path(study.dir, "Predgrid", paste0(c("sst.", "sst.g."), rep(1:12, each = 2), ".tif")))))
+  d <- terra::rast(file.path(study.dir, "depth.tif"))
+  expect_true(terra::compareGeom(d, genpredrast, stopOnError = FALSE))
+})
