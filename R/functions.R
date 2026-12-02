@@ -2913,9 +2913,10 @@ align.raster.crs <- function(r,
 #' Build segment data with environmental covariates from watch data
 #'
 #' Creates the DSM segment data frame from \code{the.data$watches}, extracts
-#' depth, depth gradient, SST, and SST gradient at each watch location from
-#' pre-downloaded raster files, scales all covariates, and saves the result
-#' as both an RData file and a shapefile.
+#' every covariate in the registry (\code{spec}) at each watch location from
+#' the rasters 00.02 wrote - static ones directly, monthly ones from the
+#' raster for the segment's own month - scales all covariates, and saves the
+#' result as both an RData file and a shapefile.
 #'
 #' Expects project globals \code{predLayerGridDir}, \code{segdatloc},
 #' and \code{ShapeDir} in the calling environment.
@@ -2952,6 +2953,12 @@ align.raster.crs <- function(r,
 #'   as \code{ENV_RASTER_EXT}, because a SubProject's rasters change format only
 #'   when it is rebuilt from \code{00.02} (issue #60). Defaults to \code{".img"}
 #'   so a SubProject not yet rebuilt reads what it has on disk.
+#' @param spec The covariate registry, \code{env_covar_spec} from
+#'   \code{analysis_settings.R} by default; see \code{\link{check.env.covar.spec}}.
+#'   Every row's covariate (and gradient, where \code{do_gradient}) is
+#'   extracted and scaled (0.54.0, #185). Before 0.54.0 depth, depth.g, sst and
+#'   sst.g were written out here by name; the registry's depth and sst rows
+#'   reproduce exactly those columns.
 #' @param verbose If \code{TRUE}, print progress messages.
 #' @return \code{sf} data frame of segment data with covariates attached.
 #' @export
@@ -2960,8 +2967,10 @@ create.segdata <- function(the.data,
                            outproj,
                            scale.factors,
                            raster.ext = ".img",
+                           spec = env_covar_spec,
                            verbose = FALSE) {
   checkmate::expect_choice(raster.ext, c(".img", ".tif"))
+  checkmate::expect_data_frame(spec, min.rows = 1)
 
   # create initial segdata and reproject
   if (verbose) message("Creating initial segdata from watches")
@@ -2990,8 +2999,21 @@ create.segdata <- function(the.data,
     unique %>%
     stringr::str_sort()
 
-  ### Depth and other static rasters
+  ### Which covariates, and where their rasters are
   #
+  # Since 0.54.0 (#185) every covariate comes from the registry, `spec`
+  # (env_covar_spec in analysis_settings.R), instead of being written out here
+  # one by one. Static rows are one raster each, <name><ext>, at the top of
+  # predLayerGridDir; dynamic (monthly) rows are one raster per month,
+  # <name>/<name>.YYYY-MM-16<ext>. A row with do_gradient also has
+  # <name>.g<ext> or <name>/<name>.g.YYYY-MM-16<ext>. These are the paths and
+  # names 00.02 has always written for depth and sst, so with the registry
+  # holding just those two rows this function reads the same files, in the
+  # same order, and returns the same columns in the same order as before.
+  check.env.covar.spec(spec)
+  static.rows  <- spec[spec$var_type == "static", ]
+  dynamic.rows <- spec[spec$var_type == "dynamic", ]
+
   # Every raster read here is passed through align.raster.crs(). Until a
   # SubProject is rebuilt they are .img (raster.ext), whose HFA driver does not round-trip an anonymous datum,
   # so on a SubProject whose segProj carries +ellps= but no +datum= the WKT
@@ -2999,92 +3021,56 @@ create.segdata <- function(the.data,
   # terra::extract() to reproject the vector and warn once per extract. The
   # restamp is measured, not assumed - see ?align.raster.crs, which also
   # records why the reprojection was harmless when this was diagnosed.
-  # Depth
-  depth <- terra::rast(file.path(predLayerGridDir, paste0("depth", raster.ext))) %>%
-    align.raster.crs(outproj, what = "depth", verbose = verbose)
+  read.aligned <- function(files, what)
+    terra::rast(files) %>%
+    align.raster.crs(outproj, what = what, verbose = verbose)
 
-  # Depth gradient
-  depth.g <- terra::rast(file.path(predLayerGridDir, paste0("depth.g", raster.ext))) %>%
-    align.raster.crs(outproj, what = "depth.g", verbose = verbose)
+  ###---------------------------------------------------------------------------
+  ### Static covariates: one raster each, extracted at every segment
+  #
+  # A segment outside the raster gets NA here, and 00.04 stops on an NA depth,
+  # because that means 00.01's clip and 00.02's grid disagree (#97).
+  for (i in seq_len(nrow(static.rows))) {
+    nm <- static.rows$var_name[i]
+    layers <- if (static.rows$do_gradient[i]) c(nm, paste0(nm, ".g")) else nm
+    for (ly in layers) {
+      if (verbose) message("Extracting ", ly, " at watch locations")
+      r <- read.aligned(file.path(predLayerGridDir, paste0(ly, raster.ext)), ly)
+      segdata <-
+        terra::extract(
+          r,
+          terra::vect(segdata),
+          bind = TRUE
+        ) %>%
+        sf::st_as_sf()
+    }
+  }
 
-  # SST
+  ###---------------------------------------------------------------------------
+  ### Monthly covariates: each segment takes the raster for its own month
   #
   # A month with no raster is dropped here rather than being allowed to error.
   # terra::rast() on a missing file stops the whole run, which is a poor way to
-  # find out that four watches fall outside the SST download - and the data can
+  # find out that four watches fall outside a download - and the data can
   # widen without warning: a study-area buffer keeps effort that used to be
   # clipped away (issue #33), a new SOMEC delivery arrives with later dates, the
-  # ECSAS year range moves. Those rows get NA sst and sst.g, and the NA filter in
-  # Generic_2_dsm.Rmd then drops them exactly as it drops a segment with no
-  # depth. Loud, because the right fix is usually to download the missing month.
-  sst.available <- dates.needed[
-    file.exists(file.path(predLayerGridDir, "sst",
-                          paste0("sst.", dates.needed, raster.ext))) &
-    file.exists(file.path(predLayerGridDir, "sst",
-                          paste0("sst.g.", dates.needed, raster.ext)))]
-
-  sst.missing <- setdiff(dates.needed, sst.available)
-  if (length(sst.missing)) {
-    n.affected <- sum(paste0(segdata$MonthYear, "-16") %in% sst.missing)
-    warning(sprintf(
-      paste0("create.segdata: no SST raster for %d of %d months needed (%s). ",
-             "%d of %d segments get NA sst/sst.g and will be dropped by the ",
-             "NA filter before fitting. Download the missing month(s) if those ",
-             "segments matter."),
-      length(sst.missing), length(dates.needed),
-      paste(sub("-16$", "", sst.missing), collapse = ", "),
-      n.affected, nrow(segdata)), immediate. = TRUE)
-  }
-
-  if (!length(sst.available))
-    stop("create.segdata: no SST raster exists for any month in the segment data.")
-
-  sst <- terra::rast(file.path(predLayerGridDir, "sst",
-                               paste0("sst.", sst.available, raster.ext))) %>%
-    align.raster.crs(outproj, what = "sst rasters", verbose = verbose)
-
-  # SST gradient
-  sst.g <- terra::rast(file.path(predLayerGridDir, "sst",
-                                 paste0("sst.g.", sst.available, raster.ext))) %>%
-    align.raster.crs(outproj, what = "sst.g rasters", verbose = verbose)
-
-  ###---------------------------------------------------------------------------
-  ### Extract raster values at segdata locations
-
-  ### Extract depth values
-  if (verbose) message("Extracting depth at watch locations")
-  segdata <-
-    terra::extract(
-      depth,
-      terra::vect(segdata),
-      bind = TRUE
-    ) %>%
-    sf::st_as_sf()
-
-  ### Extract depth gradient values
-  if (verbose) message("Extracting depth gradient at watch locations")
-  segdata <-
-    terra::extract(
-      depth.g,
-      terra::vect(segdata),
-      bind = TRUE
-    ) %>%
-    sf::st_as_sf()
-
-  ### Extract SST and SST gradient values
+  # ECSAS year range moves. Those rows get NA for that covariate, and the NA
+  # filter in 01.90 then drops them if the covariate is in dsm.covars.ns,
+  # exactly as it drops a segment with no depth. Loud, because the right fix is
+  # usually to download the missing month. Availability is decided per
+  # covariate: each product has its own coverage (OC-CCI chlorophyll and the
+  # CMEMS altimetry end on different dates from MUR SST).
   #
   # Rows whose month has no raster are held out of the extract and given NA,
   # because terra::extract(layer = ) errors on a layer name it does not hold.
-  # Both covariates use the same set of months, so one split serves both.
-  # Ordering is restored explicitly rather than assumed.
-  has.sst <- paste0(segdata$MonthYear, "-16") %in% sst.available
-
-  extract.by.month <- function(dat, rast, prefix, out.name) {
-    if (all(!has.sst)) {
+  # A covariate and its gradient use the same set of months, so one split
+  # serves both. Ordering is restored explicitly rather than assumed.
+  extract.by.month <- function(dat, rast, prefix, out.name, has) {
+    if (all(!has)) {
       dat[[out.name]] <- NA_real_
       return(dat)
     }
-    keep <- dat[has.sst, ]
+    keep <- dat[has, ]
     got <- terra::extract(
       rast,
       terra::vect(keep),
@@ -3098,34 +3084,74 @@ create.segdata <- function(the.data,
       # direct per-layer extract). any_of() drops it under either.
       dplyr::select(-dplyr::any_of("layer"))
 
-    if (all(has.sst)) return(got)
+    if (all(has)) return(got)
 
-    drop <- dat[!has.sst, ]
+    drop <- dat[!has, ]
     drop[[out.name]] <- NA_real_
     out <- rbind(got, drop[, names(got)])
     # Back into the incoming row order - rbind put the held-out rows last.
-    out[order(c(which(has.sst), which(!has.sst))), ]
+    out[order(c(which(has), which(!has))), ]
   }
 
-  if (verbose) message("Extracting sst at watch locations")
-  segdata <- extract.by.month(segdata, sst, "sst.", "sst")
+  for (i in seq_len(nrow(dynamic.rows))) {
+    nm <- dynamic.rows$var_name[i]
+    layers <- if (dynamic.rows$do_gradient[i]) c(nm, paste0(nm, ".g")) else nm
+    dir <- file.path(predLayerGridDir, nm)
 
-  if (verbose) message("Extracting sst gradient at watch locations")
-  has.sst <- paste0(segdata$MonthYear, "-16") %in% sst.available
-  segdata <- extract.by.month(segdata, sst.g, "sst.g.", "sst.g")
+    # A month counts as available only when every layer of this covariate
+    # (the covariate and, if any, its gradient) has a file for it.
+    exists.all <- Reduce(`&`, lapply(layers, function(ly)
+      file.exists(file.path(dir, paste0(ly, ".", dates.needed, raster.ext)))))
+    available <- dates.needed[exists.all]
+
+    missing <- setdiff(dates.needed, available)
+    if (length(missing)) {
+      n.affected <- sum(paste0(segdata$MonthYear, "-16") %in% missing)
+      warning(sprintf(
+        paste0("create.segdata: no %s raster for %d of %d months needed (%s). ",
+               "%d of %d segments get NA %s and will be dropped by the ",
+               "NA filter before fitting if it is a DSM covariate. Download the ",
+               "missing month(s) if those segments matter."),
+        nm, length(missing), length(dates.needed),
+        paste(sub("-16$", "", missing), collapse = ", "),
+        n.affected, nrow(segdata), paste(layers, collapse = "/")), immediate. = TRUE)
+    }
+
+    if (!length(available))
+      stop(sprintf("create.segdata: no %s raster exists for any month in the segment data.", nm))
+
+    has <- paste0(segdata$MonthYear, "-16") %in% available
+    for (ly in layers) {
+      if (verbose) message("Extracting ", ly, " at watch locations")
+      r <- read.aligned(file.path(dir, paste0(ly, ".", available, raster.ext)),
+                        paste(ly, "rasters"))
+      segdata <- extract.by.month(segdata, r, paste0(ly, "."), ly, has)
+    }
+  }
 
   ###---------------------------------------------------------------------------
   ## Add scaled versions of all preds.
+  #
+  # <col>.sc = (col - <col>_mean) / <col>_sd, with the moments 00.03 took over
+  # the training area. Order: the static covariates, then x and y, then the
+  # monthly ones - the order the columns were written out in before 0.54.0
+  # (depth.sc, depth.g.sc, x.sc, y.sc, sst.sc, sst.g.sc), so the saved segment
+  # data come out column for column the same. A covariate with no moments in
+  # scale.factors (a registry row added after 00.03 last ran) stops here
+  # rather than being scaled by NULL into an empty column.
   if (verbose) message("Scaling covars")
-
-  segdata %<>%
-    dplyr::mutate(depth.sc = (depth - scale.factors$depth_mean)/scale.factors$depth_sd,
-                  depth.g.sc = (depth.g - scale.factors$depth.g_mean)/scale.factors$depth.g_sd,
-                  x.sc = (x - scale.factors$x_mean)/scale.factors$x_sd,
-                  y.sc = (y - scale.factors$y_mean)/scale.factors$y_sd,
-                  sst.sc = (sst - scale.factors$sst_mean)/scale.factors$sst_sd,
-                  sst.g.sc = (sst.g - scale.factors$sst.g_mean)/scale.factors$sst.g_sd,
-    )
+  sc.cols <- c(env.covar.columns(spec, types = "static"), "x", "y",
+               env.covar.columns(spec, types = "dynamic"))
+  no.moments <- sc.cols[!paste0(sc.cols, "_mean") %in% names(scale.factors) |
+                          !paste0(sc.cols, "_sd") %in% names(scale.factors)]
+  if (length(no.moments))
+    stop("create.segdata: scale.factors has no mean/sd for ",
+         paste(no.moments, collapse = ", "), ". Re-render 00.03.")
+  sc.exprs <- purrr::map(sc.cols, function(v)
+    rlang::expr((!!rlang::sym(v) - scale.factors[[!!paste0(v, "_mean")]]) /
+                  scale.factors[[!!paste0(v, "_sd")]]))
+  names(sc.exprs) <- paste0(sc.cols, ".sc")
+  segdata %<>% dplyr::mutate(!!!sc.exprs)
 
   ###---------------------------------------------------------------------------
   ## Save segdata
@@ -3686,11 +3712,30 @@ ncdf.to.raster <- function(filename,
 
   # netCDF may have multiple "layers" - one for each time step. Note there may
   # be only 1 time step.
-  if ("time" %in% dims$name)
+  #
+  # The time axis is read in whatever unit the file declares (0.54.0, #185).
+  # Until then this assumed seconds since 1970, which is what every ERDDAP
+  # download carries, but CMEMS and some other providers write days or hours,
+  # and reading days as seconds would date every layer to January 1970 without
+  # an error. Seconds take the multiplier 1, so an ERDDAP file is converted by
+  # exactly the arithmetic it always was. Anything other than seconds, hours or
+  # days since 1970-01-01 stops rather than being guessed at.
+  if ("time" %in% dims$name) {
+    t.units <- ncdf4::ncatt_get(x, "time", "units")$value
+    to.seconds <- if (grepl("^seconds since 1970-01-01", t.units)) {
+      1
+    } else if (grepl("^hours since 1970-01-01", t.units)) {
+      3600
+    } else if (grepl("^days since 1970-01-01", t.units)) {
+      86400
+    } else {
+      stop(sprintf("ncdf.to.raster: unsupported time units '%s' in %s; expected seconds, hours or days since 1970-01-01.",
+                   t.units, filename))
+    }
     dates <-
-    (ncdf4::ncvar_get(x, "time") / 86400) %>%  # convert seconds → days since 1970-01-01
-    lubridate::as_date(origin = lubridate::origin)
-  else
+      (ncdf4::ncvar_get(x, "time") * to.seconds / 86400) %>%  # seconds -> days since 1970-01-01
+      lubridate::as_date(origin = lubridate::origin)
+  } else
     dates <- ""
 
   # get rasters for each date
@@ -3715,7 +3760,14 @@ ncdf.to.raster <- function(filename,
     names(res) <- paste(dataset, dates, sep = ".")
   } else {
     res <- res[[1]]
-    names(res) <- dataset
+    # A file with a time axis keeps its date even when it holds one time step
+    # (0.54.0, #185). It used to be named plain `dataset` here, so a one-month
+    # file lost its date and rast.monthly.mean() and the month-matched segment
+    # lookup could not place it - which is why the June 2023 SST fill (#179)
+    # had to be written into the year file rather than shipped as its own.
+    # A file with no time axis (ETOPO) has dates == "" and is still named
+    # plain `dataset`.
+    names(res) <- if (identical(dates, "")) dataset else paste(dataset, dates, sep = ".")
   }
   res
 }
@@ -3777,19 +3829,31 @@ import.netCDF <-
 #' averages from a multi-year monthly raster stack.
 #'
 #' @param mnth Integer calendar month (1 = January, …, 12 = December).
-#' @param r \code{SpatRaster} with layer names containing \code{"-MM-"}
-#'   date strings.
+#' @param r \code{SpatRaster} with layer names ending in a
+#'   \code{YYYY-MM-DD} date, e.g. \code{"sst.2015-01-16"}.
+#' @param na.rm logical(1). Passed to \code{terra::mean()}. \code{FALSE} (the
+#'   default, and the only behaviour before 0.54.0) makes a cell NA if it is
+#'   NA in any year; \code{TRUE} averages over the years that have a value,
+#'   which a gappy product such as ocean colour needs (#185).
 #' @return A single-layer \code{SpatRaster} representing the mean for
 #'   \code{mnth}.
 #' @export
-rast.monthly.mean <- function(mnth, r){
+rast.monthly.mean <- function(mnth, r, na.rm = FALSE){
+  checkmate::expect_flag(na.rm)
   message("Getting monthly means for month ", mnth)
+  # The month is the MM of the date the layer name ENDS with. Until 0.54.0 it
+  # was the second dot-separated field, then the second dash-separated one,
+  # which reads "sst.2015-01-16" correctly but would read a covariate whose
+  # name itself has a dot ("dist.coast.2015-...") from the wrong field. The
+  # regex gives the same month for every name the old parser handled.
   r.mnths <- names(r) %>%
-    stringr::str_split_fixed(stringr::fixed("."), n = Inf) %>%
-    magrittr::extract(, 2) %>%
-    stringr::str_split_fixed(stringr::fixed("-"), n = Inf) %>%
-    magrittr::extract(, 2) %>%
+    stringr::str_match("([0-9]{4})-([0-9]{2})-[0-9]{2}$") %>%
+    magrittr::extract(, 3) %>%
     as.integer
+
+  if (anyNA(r.mnths))
+    stop("rast.monthly.mean: layer name(s) without a trailing YYYY-MM-DD date: ",
+         paste(head(names(r)[is.na(r.mnths)], 5), collapse = ", "))
 
   sel <- r[[which(r.mnths == mnth)]]
 
@@ -3798,7 +3862,9 @@ rast.monthly.mean <- function(mnth, r){
   # NA ("argument is not numeric or logical") instead of the cell-wise mean
   # raster. The caller then fails with "none of the elements of x are a
   # SpatRaster". Same root cause as the terra::plot() note in create.ncdf.rast.
-  terra::mean(sel)
+  # na.rm is passed only when TRUE, so the default call is exactly the call
+  # this function always made.
+  if (na.rm) terra::mean(sel, na.rm = TRUE) else terra::mean(sel)
 }
 
 #' Produce a dotchart for a single column of a data frame
@@ -11674,10 +11740,13 @@ create.dsm.data <- function(species, df.mod.specs, init_segdata) {
       LongEnd,
       x,
       y,
-      depth,
-      depth.g,
-      sst,
-      sst.g,
+      # Every covariate (and gradient) the registry defines, in registry order
+      # (0.54.0, #185). Until then this was a literal depth, depth.g, sst,
+      # sst.g, which is exactly what the registry gives while it holds those
+      # two rows, so the column order is unchanged. any_of() because a
+      # covariate added to the registry after a SubProject's 00.04 ran is not
+      # in its segment data yet.
+      dplyr::any_of(env.covar.columns(env_covar_spec)),
       Effort,
       segment.area,
       platform,
@@ -11878,7 +11947,12 @@ gradient.disagg.factor <- function(src, coarse.km, mid.lat) {
 #'   clamped, so the returned depth kept land elevations as negative depths.
 #' @param fill logical(1). Whether to NA-fill before differentiating. FALSE for
 #'   covariates with no gaps.
-#' @return list with `covar` and `grad`, both SpatRasters on `coarse`.
+#' @param gradient logical(1). `FALSE` skips the gradient and only projects,
+#'   clamps and reduces the covariate, returning `grad = NULL` (0.54.0, #185:
+#'   a registry covariate with `do_gradient = FALSE`, e.g. EKE). `TRUE`, the
+#'   default, is the behaviour before 0.54.0.
+#' @return list with `covar` and `grad`, both SpatRasters on `coarse` (`grad`
+#'   is `NULL` when `gradient = FALSE`).
 #'
 #' @section Project globals:
 #' Reads \code{GRADIENT_NA_FILL_PASSES}, \code{SOBEL_KERNEL_GAIN} and
@@ -11888,11 +11962,12 @@ gradient.disagg.factor <- function(src, coarse.km, mid.lat) {
 #' analysis rather than of a single call.
 #' @export
 fine.gradient <- function(src, coarse, coarse.km, mid.lat,
-                          clamp.lower = NULL, fill = TRUE) {
+                          clamp.lower = NULL, fill = TRUE, gradient = TRUE) {
   checkmate::expect_class(src, "SpatRaster")
   checkmate::expect_class(coarse, "SpatRaster")
   checkmate::expect_number(coarse.km, lower = 0, finite = TRUE)
   checkmate::expect_flag(fill)
+  checkmate::expect_flag(gradient)
   checkmate::expect_number(clamp.lower, finite = TRUE, null.ok = TRUE)
 
   n <- gradient.disagg.factor(src, coarse.km, mid.lat)
@@ -11915,6 +11990,16 @@ fine.gradient <- function(src, coarse, coarse.km, mid.lat,
   # as clamping the reduced raster when GRADIENT_AGG_FUN is median.
   if (!is.null(clamp.lower))
     x <- terra::clamp(x, lower = clamp.lower, values = TRUE)
+
+  # No gradient wanted: reduce the covariate exactly as below and stop. The
+  # reduction is the same aggregate() call the gradient path makes, so a
+  # covariate built here is the same as the `covar` half of a gradient build.
+  if (!gradient) {
+    if (n > 1)
+      x <- terra::aggregate(x, fact = n, fun = GRADIENT_AGG_FUN, na.rm = TRUE)
+    names(x) <- names(src)
+    return(list(covar = x, grad = NULL))
+  }
 
   g.in <- x
   if (fill)

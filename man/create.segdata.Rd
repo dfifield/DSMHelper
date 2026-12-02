@@ -10,6 +10,7 @@ create.segdata(
   outproj,
   scale.factors,
   raster.ext = ".img",
+  spec = env_covar_spec,
   verbose = FALSE
 )
 }
@@ -30,6 +31,13 @@ as \code{ENV_RASTER_EXT}, because a SubProject's rasters change format only
 when it is rebuilt from \code{00.02} (issue #60). Defaults to \code{".img"}
 so a SubProject not yet rebuilt reads what it has on disk.}
 
+\item{spec}{The covariate registry, \code{env_covar_spec} from
+\code{analysis_settings.R} by default; see \code{\link{check.env.covar.spec}}.
+Every row's covariate (and gradient, where \code{do_gradient}) is
+extracted and scaled (0.54.0, #185). Before 0.54.0 depth, depth.g, sst and
+sst.g were written out here by name; the registry's depth and sst rows
+reproduce exactly those columns.}
+
 \item{verbose}{If \code{TRUE}, print progress messages.}
 }
 \value{
@@ -37,9 +45,10 @@ so a SubProject not yet rebuilt reads what it has on disk.}
 }
 \description{
 Creates the DSM segment data frame from \code{the.data$watches}, extracts
-depth, depth gradient, SST, and SST gradient at each watch location from
-pre-downloaded raster files, scales all covariates, and saves the result
-as both an RData file and a shapefile.
+every covariate in the registry (\code{spec}) at each watch location from
+the rasters 00.02 wrote - static ones directly, monthly ones from the
+raster for the segment's own month - scales all covariates, and saves the
+result as both an RData file and a shapefile.
 }
 \details{
 Expects project globals \code{predLayerGridDir}, \code{segdatloc},

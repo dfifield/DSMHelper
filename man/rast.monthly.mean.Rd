@@ -4,13 +4,18 @@
 \alias{rast.monthly.mean}
 \title{Compute the mean raster for a given calendar month}
 \usage{
-rast.monthly.mean(mnth, r)
+rast.monthly.mean(mnth, r, na.rm = FALSE)
 }
 \arguments{
 \item{mnth}{Integer calendar month (1 = January, …, 12 = December).}
 
-\item{r}{\code{SpatRaster} with layer names containing \code{"-MM-"}
-date strings.}
+\item{r}{\code{SpatRaster} with layer names ending in a
+\code{YYYY-MM-DD} date, e.g. \code{"sst.2015-01-16"}.}
+
+\item{na.rm}{logical(1). Passed to \code{terra::mean()}. \code{FALSE} (the
+default, and the only behaviour before 0.54.0) makes a cell NA if it is
+NA in any year; \code{TRUE} averages over the years that have a value,
+which a gappy product such as ocean colour needs (#185).}
 }
 \value{
 A single-layer \code{SpatRaster} representing the mean for
