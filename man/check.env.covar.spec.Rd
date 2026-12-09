@@ -40,10 +40,23 @@ or \code{"log10"} (chlorophyll).}
 \code{\link{distance.covariate}} instead of being gridded as it is.}
 \item{clamp_lower, na_fill}{\code{fine.gradient()}'s \code{clamp.lower}
 (\code{NA} for none) and \code{fill}.}
-\item{gap_fill}{\code{"none"} or \code{"climatology"} (dynamic rows): fill
-a cell missing in one month from that cell's mean for the same calendar
-month over all years, at source resolution, before gridding. For ocean
-colour, which has no data under cloud or in winter darkness.}
+\item{gap_fill}{(dynamic rows) \code{"none"}, \code{"climatology"} or
+\code{"nearest"}.
+\describe{
+\item{\code{"climatology"}}{fills a cell missing in one month from
+that cell's mean for the same calendar month over all years, at
+source resolution, before gridding. For ocean colour, which has no
+data under cloud or in winter darkness.}
+\item{\code{"nearest"}}{(0.57.0, #185) fills cells still NA on the
+analysis grid AFTER gridding from their neighbours, up to
+\code{nearest.passes} cells out (\code{\link{fill.nearest.cells}}).
+For satellite altimetry, which masks a strip along the coast: on Atl
+IMRP 7 of 15,991 prediction cells had no sea level anomaly or eddy
+kinetic energy in any month, and 00.03 builds the prediction cells
+from the \code{in_dsm} covariates, so with \code{in_dsm = TRUE}
+those cells would vanish from every prediction. Only NA cells
+change; every value the source provides is kept as it was.}
+}}
 \item{valid_min, valid_max}{Plausibility bounds on the source after the
 transform (\code{NA} for none). A layer outside them stops 00.02: on
 2026-10-19 a corrupt SST file reached the models with values up to 1e35.}

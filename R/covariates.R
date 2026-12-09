@@ -47,10 +47,23 @@
 #'     \code{\link{distance.covariate}} instead of being gridded as it is.}
 #'   \item{clamp_lower, na_fill}{\code{fine.gradient()}'s \code{clamp.lower}
 #'     (\code{NA} for none) and \code{fill}.}
-#'   \item{gap_fill}{\code{"none"} or \code{"climatology"} (dynamic rows): fill
-#'     a cell missing in one month from that cell's mean for the same calendar
-#'     month over all years, at source resolution, before gridding. For ocean
-#'     colour, which has no data under cloud or in winter darkness.}
+#'   \item{gap_fill}{(dynamic rows) \code{"none"}, \code{"climatology"} or
+#'     \code{"nearest"}.
+#'     \describe{
+#'       \item{\code{"climatology"}}{fills a cell missing in one month from
+#'         that cell's mean for the same calendar month over all years, at
+#'         source resolution, before gridding. For ocean colour, which has no
+#'         data under cloud or in winter darkness.}
+#'       \item{\code{"nearest"}}{(0.57.0, #185) fills cells still NA on the
+#'         analysis grid AFTER gridding from their neighbours, up to
+#'         \code{nearest.passes} cells out (\code{\link{fill.nearest.cells}}).
+#'         For satellite altimetry, which masks a strip along the coast: on Atl
+#'         IMRP 7 of 15,991 prediction cells had no sea level anomaly or eddy
+#'         kinetic energy in any month, and 00.03 builds the prediction cells
+#'         from the \code{in_dsm} covariates, so with \code{in_dsm = TRUE}
+#'         those cells would vanish from every prediction. Only NA cells
+#'         change; every value the source provides is kept as it was.}
+#'     }}
 #'   \item{valid_min, valid_max}{Plausibility bounds on the source after the
 #'     transform (\code{NA} for none). A layer outside them stops 00.02: on
 #'     2026-10-19 a corrupt SST file reached the models with values up to 1e35.}
@@ -87,7 +100,7 @@ check.env.covar.spec <- function(spec) {
   stopifnot(all(spec$var_type %in% c("static", "dynamic")),
             all(spec$transform %in% c("none", "negate", "log10")),
             all(spec$derive %in% c("none", "dist.coast", "dist.shelf")),
-            all(spec$gap_fill %in% c("none", "climatology")),
+            all(spec$gap_fill %in% c("none", "climatology", "nearest")),
             is.logical(spec$do_gradient), is.logical(spec$na_fill),
             is.logical(spec$in_dsm), is.logical(spec$in_extrap),
             !anyNA(spec$do_gradient), !anyNA(spec$in_dsm), !anyNA(spec$in_extrap))
@@ -364,6 +377,9 @@ distance.covariate <- function(depth.src, coarse, coarse.km, mid.lat,
 #' @param isobath.m,margin.km For distance rows; see
 #'   \code{\link{distance.covariate}}.
 #' @param make.plots Plot each covariate's study-area copy.
+#' @param nearest.passes For \code{gap_fill = "nearest"} rows: how many cells out
+#'   a gap may be filled from (\code{\link{fill.nearest.cells}}). 3 analysis-grid
+#'   cells (~30 km at 10 km) covers altimetry's coastal mask on Atl IMRP.
 #' @return Named list, one element per row: \code{dates}, the
 #'   \code{YYYY-MM-16} dates a monthly row has rasters for (\code{NULL} for
 #'   static rows). Invisibly.
@@ -373,12 +389,14 @@ build.covariate.rasters <- function(spec, gradrast, genpredrast, coarse.km, mid.
                                     use.cache = FALSE,
                                     isobath.m = SHELF_BREAK_DEPTH_M,
                                     margin.km = DIST_SEARCH_MARGIN_KM,
-                                    make.plots = TRUE) {
+                                    make.plots = TRUE,
+                                    nearest.passes = 3) {
   check.env.covar.spec(spec)
   checkmate::expect_class(gradrast, "SpatRaster")
   checkmate::expect_class(genpredrast, "SpatRaster")
   checkmate::expect_choice(raster.ext, c(".img", ".tif"))
   checkmate::expect_flag(use.cache)
+  checkmate::expect_count(nearest.passes, positive = TRUE)
 
   # Write a raster to <dir>/<layer name><ext>, one file per layer.
   write.layers <- function(r, dir) {
@@ -496,7 +514,7 @@ build.covariate.rasters <- function(spec, gradrast, genpredrast, coarse.km, mid.
         # were not, and sst.g differed by an order of magnitude - #11). A
         # gap-filled product averages over the years that have a value.
         mnthly.src <- purrr::map(1:12, rast.monthly.mean, r = src,
-                                 na.rm = row$gap_fill != "none") %>% terra::rast()
+                                 na.rm = row$gap_fill == "climatology") %>% terra::rast()
         names(mnthly.src) <- paste0(nm, ".", 1:12)
         m <- fine.gradient(mnthly.src, gradrast, coarse.km, mid.lat,
                            clamp.lower = clamp, fill = row$na_fill,
@@ -511,6 +529,30 @@ build.covariate.rasters <- function(spec, gradrast, genpredrast, coarse.km, mid.
         if (!is.null(grad)) write.layers(grad, grid.sub)
         write.layers(mnthly, grid.pg)
         if (!is.null(mnthly.g)) write.layers(mnthly.g, grid.pg)
+      }
+
+      # Nearest-cell fill (gap_fill = "nearest", 0.57.0, #185). Done here,
+      # after both the build and the cache branch, so a run with
+      # use.cache = TRUE also fills a cache built before 0.57.0 - and then
+      # rewrites the cache, so create.segdata() (which reads these unmasked
+      # analysis-grid rasters) sees the same filled values as the prediction
+      # grid. Only cells that were NA change, so a re-run on an already
+      # filled cache finds nothing to do and writes nothing.
+      if (row$gap_fill == "nearest") {
+        f <- fill.nearest.cells(covar, passes = nearest.passes, what = nm)
+        fm <- fill.nearest.cells(mnthly, passes = nearest.passes, what = paste(nm, "climatology"))
+        if (f$n.filled > 0) { covar <- f$r; write.layers(covar, grid.sub) }
+        if (fm$n.filled > 0) { mnthly <- fm$r; write.layers(mnthly, grid.pg) }
+        # A gradient is differentiated from the unfilled field, so its edge
+        # cells are NA for the same reason; fill them the same way.
+        if (!is.null(grad)) {
+          fg <- fill.nearest.cells(grad, passes = nearest.passes, what = grad.nm)
+          if (fg$n.filled > 0) { grad <- fg$r; write.layers(grad, grid.sub) }
+        }
+        if (!is.null(mnthly.g)) {
+          fmg <- fill.nearest.cells(mnthly.g, passes = nearest.passes, what = paste(grad.nm, "climatology"))
+          if (fmg$n.filled > 0) { mnthly.g <- fmg$r; write.layers(mnthly.g, grid.pg) }
+        }
       }
 
       # Study-area copies: the climatology for 00.03's prediction grid, and
@@ -531,4 +573,56 @@ build.covariate.rasters <- function(spec, gradrast, genpredrast, coarse.km, mid.
     gc()
   }
   invisible(out)
+}
+
+
+#' Fill NA cells of a raster from their neighbours, ring by ring
+#'
+#' Each pass replaces every NA cell that has at least one non-NA cell among its
+#' 8 neighbours by the mean of those neighbours (\code{terra::focal()} with
+#' \code{na.policy = "only"}), so a gap is filled from its edge inwards, one
+#' cell per pass. Cells that hold a value are never changed. Used by
+#' \code{\link{build.covariate.rasters}} for registry rows with
+#' \code{gap_fill = "nearest"} (#185): satellite altimetry masks a coastal strip,
+#' and a covariate in \code{dsm.covars.ns} that is NA in a cell removes that
+#' prediction cell in 00.03.
+#'
+#' Land is filled as well, up to \code{passes} cells inland. That is harmless:
+#' a prediction cell exists only where every \code{in_dsm} covariate has a
+#' value, and SST is NA over land, so a filled land cell never becomes a
+#' prediction cell, and no segment lies on land.
+#'
+#' @param r SpatRaster, any number of layers (each filled on its own).
+#' @param passes Integer >= 1, the most cells out a gap is filled from.
+#' @param what Label for the message.
+#' @return List: \code{r}, the filled raster (layer names kept), and
+#'   \code{n.filled}, the number of cell-layers that changed from NA.
+#' @examples
+#' r <- terra::rast(matrix(c(1, 2, NA, 4, NA, NA, 7, 8, 9), 3))
+#' fill.nearest.cells(r, passes = 1)$n.filled
+#' @export
+fill.nearest.cells <- function(r, passes = 3, what = names(r)[1]) {
+  checkmate::expect_class(r, "SpatRaster")
+  checkmate::expect_count(passes, positive = TRUE)
+  checkmate::expect_string(what)
+
+  # NA count per layer before, so the message can say what changed.
+  before <- terra::global(is.na(r), "sum")[, 1]
+  out <- r
+  for (k in seq_len(passes)) {
+    # 3x3 window of weights 1; fun = mean over the non-NA neighbours.
+    # na.policy = "only" computes the focal value ONLY where the centre cell is
+    # NA, and returns the centre value unchanged elsewhere - so a cell with
+    # data is never smoothed. na.rm = TRUE makes an NA cell with any data
+    # neighbour take their mean; one with none stays NA for the next pass.
+    out <- terra::focal(out, w = 3, fun = "mean", na.policy = "only", na.rm = TRUE)
+  }
+  names(out) <- names(r)
+  after <- terra::global(is.na(out), "sum")[, 1]
+  n.filled <- sum(before - after)
+  if (n.filled > 0)
+    message(sprintf("%s: nearest-cell fill (%d pass%s) filled %d cell-layers over %d layer(s); %d NA cell-layers remain (land beyond the fill, or gaps wider than %d cells)",
+                    what, passes, if (passes == 1) "" else "es", n.filled,
+                    terra::nlyr(r), sum(after), passes))
+  list(r = out, n.filled = n.filled)
 }
