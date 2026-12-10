@@ -4,7 +4,15 @@
 \alias{import.netCDF}
 \title{Import and stack multiple NetCDF files as a SpatRaster}
 \usage{
-import.netCDF(folder, pattern, variable, inproj, outproj = NULL, to = NULL)
+import.netCDF(
+  folder,
+  pattern,
+  variable,
+  inproj,
+  outproj = NULL,
+  to = NULL,
+  plot = TRUE
+)
 }
 \arguments{
 \item{folder}{Directory path containing the NetCDF files.}
@@ -21,6 +29,12 @@ import.netCDF(folder, pattern, variable, inproj, outproj = NULL, to = NULL)
 \item{to}{Optional \code{SpatRaster} template for reprojection and
 resampling.  When both \code{outproj} and \code{to} are given,
 \code{outproj} is ignored with a warning.}
+
+\item{plot}{logical(1). Plot every layer of every file as it is read
+(default \code{TRUE}, the behaviour before 0.58.0). Pass \code{FALSE} when
+reading many layers inside a knitr render: each plot is held on the
+graphics device, and a thousand-odd monthly layers exhausted it
+(\code{\link{read.covariate.source}} passes \code{FALSE}).}
 }
 \value{
 A \code{SpatRaster} with all layers stacked (or a single

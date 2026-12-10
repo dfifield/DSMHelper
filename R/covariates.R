@@ -165,8 +165,14 @@ read.covariate.source <- function(row, inproj) {
   checkmate::expect_data_frame(row, nrows = 1)
   nm <- row$var_name
 
+  # plot = FALSE (0.58.0): no plot per source layer. A monthly product here is
+  # hundreds of layers, and over the whole registry they exhausted the knitr
+  # graphics device on dave_workstation (Atlantic-DSM #185 Part 3, job
+  # 21bdf43). build.covariate.rasters() still plots each covariate's
+  # study-area copy and its monthly climatology, which is what 00.02 shows.
   r <- import.netCDF(folder = row$src_folder, pattern = row$src_pattern,
-                     variable = row$netcdf_vars, inproj = inproj)
+                     variable = row$netcdf_vars, inproj = inproj,
+                     plot = FALSE)
 
   # Transform. `* -1`, not unary minus, is what 00.02 always used for depth.
   r <- switch(row$transform,

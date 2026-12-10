@@ -13,7 +13,8 @@ create.ncdf.rast(
   y,
   inproj,
   outproj = NULL,
-  to = NULL
+  to = NULL,
+  plot = TRUE
 )
 }
 \arguments{
@@ -39,6 +40,9 @@ is supplied.}
 
 \item{to}{Optional \code{SpatRaster} template; if supplied the result is
 reprojected, resampled, and masked to match it.}
+
+\item{plot}{logical(1). Draw the layer (the default, and the only behaviour
+before 0.58.0). \code{FALSE} skips the plot; see \code{\link{import.netCDF}}.}
 }
 \value{
 A \code{SpatRaster} for the requested time slice.
