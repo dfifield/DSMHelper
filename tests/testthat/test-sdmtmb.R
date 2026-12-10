@@ -78,12 +78,24 @@ test_that("a fixed range gives the same fit and surface as 0.41.0", {
   # 0.42.0 added range.km = NULL and random-intercept prediction; with a fixed
   # range and no random intercept nothing may change. Reference values from
   # DSMHelper 0.41.0 on this same data, mesh and call (sdmTMB 1.2.0, TMB
-  # 1.9.x, R 4.6.1, 2026-11-15): log-likelihood, the first six fixed
-  # parameters, and the seasonal totals with and without bias correction.
+  # 1.9.x, R 4.6.1, 2026-11-15): log-likelihood, the first five fixed
+  # parameters (the sixth only as "still collapsed", see below), and the seasonal totals with and without bias correction.
   expect_equal(as.numeric(stats::logLik(fit_tw)), -1056.8840778245, tolerance = 1e-8)
-  expect_equal(unname(fit_tw$model$par[1:6]),
-               c(-1.6669772525, -1.7378645435, -1.5665760242, -1.6320518621, 0.5064366246, 12.7924570265),
+  # The first five parameters (four b_j and the next) are well determined and
+  # are compared tightly.
+  expect_equal(unname(fit_tw$model$par[1:5]),
+               c(-1.6669772525, -1.7378645435, -1.5665760242, -1.6320518621, 0.5064366246),
                tolerance = 1e-6)
+  # The sixth is ln_tau_Z, and is NOT compared to a reference value. At about
+  # 12.8 the field's standard deviation is ~exp(-12.8), i.e. the field has
+  # collapsed, and the likelihood is flat out there: under OpenBLAS (DOBBY,
+  # 2026-12-08) the optimiser stopped at 12.7871 instead of 0.41.0's 12.7925,
+  # with the negative log-likelihood equal to 10 decimals at both points. Where
+  # it stops on that plateau is rounding, not a change in the fit. What matters
+  # is that the field is still collapsed; the log-likelihood and the seasonal
+  # totals above and below still pin the fit itself.
+  expect_identical(names(fit_tw$model$par)[6], "ln_tau_Z")
+  expect_gt(unname(fit_tw$model$par[6]), 10)
   expect_equal(attr(fit_tw, "range_km"), 60, tolerance = 1e-6)
   grid <- expand.grid(cell = 1:50, Season = seasons, stringsAsFactors = FALSE)
   set.seed(2)
