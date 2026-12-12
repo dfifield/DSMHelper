@@ -28,9 +28,11 @@ by \code{ncdf4::ncvar_get()}.}
 \item{datname}{Character string variable name (e.g. \code{"sst"}); used
 in the plot title.}
 
-\item{x}{Numeric vector of longitude coordinates.}
+\item{x}{Numeric vector of longitude coordinates: the netCDF's coordinate
+variable, i.e. the cell centres, evenly spaced.}
 
-\item{y}{Numeric vector of latitude coordinates.}
+\item{y}{Numeric vector of latitude coordinates (cell centres, evenly
+spaced, ascending: the matrix is flipped so south ends up at the bottom).}
 
 \item{inproj}{Projection string or EPSG code for the input data.}
 
@@ -41,7 +43,11 @@ is supplied.}
 reprojected, resampled, and masked to match it.}
 }
 \value{
-A \code{SpatRaster} for the requested time slice.
+A \code{SpatRaster} for the requested time slice. Its extent runs
+half a cell beyond the outermost centres on every side, so each cell
+centre lies exactly on a netCDF coordinate. Before 0.61.0 the centres
+were used as the edges, which shrank every raster by one cell
+(Atlantic-DSM issue #186).
 }
 \description{
 Extracts the layer at position \code{index} from \code{dat}, flips the
