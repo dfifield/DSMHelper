@@ -13,7 +13,8 @@ create.survey.data(
   saveshp = TRUE,
   create_transects = FALSE,
   intransect.only = TRUE,
-  clip.area = NULL
+  clip.area = NULL,
+  line.clip.types = character(0)
 )
 }
 \arguments{
@@ -45,6 +46,15 @@ to.  \code{NULL} (the default) falls back to
 fallback was \code{study.area} until issue #77 renamed the polygons; every
 caller in the pipeline passes \code{clip.area} explicitly, so it exists only
 so an interactive call does something sensible.}
+
+\item{line.clip.types}{Character vector of \code{SurveyType} values whose
+watches are kept when the straight line from their start to their end
+position crosses \code{clip.area}, rather than when their start position
+is inside it. For ECSAS aerial watches, \code{"Aerial"}: they are short
+(30 s, ~1.5 km) and placed from a GPS track, and along the coast one can
+start over land and end over water. A watch of such a type with no end
+position is clipped by its start. Default \code{character(0)}: every
+watch by its start position, as before.}
 }
 \value{
 Named list with elements \code{distdata}, \code{watches}, and
@@ -68,4 +78,31 @@ prediction grid stays on the exact study area so totals still describe the
 assessment area. See the study-area buffer section of the project
 \code{CLAUDE.md}, and \code{\link{measure.study.area.buffer}} for choosing
 the width.
+
+\strong{ECSAS aerial rows} (Atlantic-DSM issue #216). \code{raw.dat} can be
+a combined ship and aerial extraction, \code{ECSASconnect::ECSAS.extract(
+survey.type = c("Ship", "Aerial"))} (ECSASconnect >= 0.7.2), with
+\code{TransectID} set from \code{AerialTransectID}. Aerial surveys record
+some things per transect or per sighting that ship surveys record per
+watch, and four aerial-only columns are read when present:
+\itemize{
+\item \code{TransectSides} (1 or 2) is taken from the data wherever it is
+not \code{NA}; elsewhere the old rule applies (2 for SOMEC aerial, else
+1).
+\item \code{SightingObserver}, \code{SightingGlare},
+\code{SightingSeaState} and \code{ObsAlt} replace the observation's
+\code{ObserverName}, \code{Glare}, \code{SeaState} and
+\code{ObsHeight} wherever they are not \code{NA}: on a two-sided
+aerial survey each side has its own observer and conditions.
+\item \code{DistBegin} and \code{DistEnd} (m) become the observation's
+\code{distbegin} and \code{distend} (km), the edges of its distance
+bin. Ship rows have none, and keep \code{NA}.
+}
+A watch with no observer (an aerial watch: the observers are per side)
+gets \code{NA} for \code{ObserverName}, not the string \code{"NA"}.
+
+Observations are kept when their watch is kept. Until 0.59.0 they were
+clipped again by the watch's start position, which gave the same answer
+for watches clipped by start position but would drop every observation of
+a watch clipped by its line (\code{line.clip.types}) that starts outside.
 }
