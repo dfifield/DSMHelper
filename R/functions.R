@@ -827,8 +827,9 @@ load.study.areas <- function(path, envir = parent.frame()) {
 #'
 #' \strong{ECSAS aerial rows} (Atlantic-DSM issue #216). \code{raw.dat} can be
 #' a combined ship and aerial extraction, \code{ECSASconnect::ECSAS.extract(
-#' survey.type = c("Ship", "Aerial"))} (ECSASconnect >= 0.7.2), with
-#' \code{TransectID} set from \code{AerialTransectID}. Aerial surveys record
+#' survey.type = c("Ship", "Aerial"))} (ECSASconnect >= 0.7.2), each part
+#' prepared by \code{\link{ecsas.survey.rows}} (prefixed IDs, \code{TransectID}
+#' from \code{AerialTransectID}) and then stacked. Aerial surveys record
 #' some things per transect or per sighting that ship surveys record per
 #' watch, and four aerial-only columns are read when present:
 #' \itemize{
