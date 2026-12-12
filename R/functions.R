@@ -3777,14 +3777,20 @@ report.nc.coverage <- function(folder, pattern = "[.]nc$",
 #'   by \code{ncdf4::ncvar_get()}.
 #' @param datname Character string variable name (e.g. \code{"sst"}); used
 #'   in the plot title.
-#' @param x Numeric vector of longitude coordinates.
-#' @param y Numeric vector of latitude coordinates.
+#' @param x Numeric vector of longitude coordinates: the netCDF's coordinate
+#'   variable, i.e. the cell centres, evenly spaced.
+#' @param y Numeric vector of latitude coordinates (cell centres, evenly
+#'   spaced, ascending: the matrix is flipped so south ends up at the bottom).
 #' @param inproj Projection string or EPSG code for the input data.
 #' @param outproj Target projection for reprojection; ignored when \code{to}
 #'   is supplied.
 #' @param to Optional \code{SpatRaster} template; if supplied the result is
 #'   reprojected, resampled, and masked to match it.
-#' @return A \code{SpatRaster} for the requested time slice.
+#' @return A \code{SpatRaster} for the requested time slice. Its extent runs
+#'   half a cell beyond the outermost centres on every side, so each cell
+#'   centre lies exactly on a netCDF coordinate. Before 0.61.0 the centres
+#'   were used as the edges, which shrank every raster by one cell
+#'   (Atlantic-DSM issue #186).
 #' @export
 create.ncdf.rast <-
   function(the.date,
@@ -3809,13 +3815,49 @@ create.ncdf.rast <-
     if (is.null(the.data))
       stop(paste0("create.ncdf.rast: illegal data dimension: ", dims ))
 
+    # The matrix is [lon, lat] (ncdf4 puts the fastest-varying netCDF
+    # dimension first), so its two sides must match the coordinate vectors.
+    if (!identical(dim(the.data), c(length(x), length(y))))
+      stop(sprintf("create.ncdf.rast: %s is %s but has %d longitudes and %d latitudes",
+                   datname, paste(dim(the.data), collapse = " x "), length(x), length(y)))
+
+    # x and y are the netCDF's coordinate variables, i.e. the CELL CENTRES.
+    # The raster's extent is its outer cell EDGES, half a cell further out on
+    # every side. Until 0.61.0 the centres were passed as the edges, so every
+    # raster was one cell narrower and shorter than its source, its cells
+    # squeezed to fit and shifted by up to half a cell at the edges of the box
+    # (Atlantic-DSM issue #186: about 0.4 km for MUR SST, 0.7 km for ETOPO,
+    # 5-7 km for 0.125 degree altimetry). half.cell() returns half the
+    # spacing, and stops if the spacing is not regular, since a raster can
+    # only represent a regular grid and the old code silently squeezed an
+    # irregular one too.
+    half.cell <- function(v, axis) {
+      if (length(v) < 2)
+        stop(sprintf("create.ncdf.rast: %s has a single %s value; the cell size cannot be inferred",
+                     datname, axis))
+      d <- diff(sort(v))
+      step <- mean(d)
+      # 1% of a cell: netCDF coordinates are often stored as float32, whose
+      # rounding (about 1e-6 degree here) is far below that, while a grid that
+      # is genuinely irregular differs by much more.
+      if (any(abs(d - step) > 0.01 * step))
+        stop(sprintf("create.ncdf.rast: %s's %s spacing is irregular (%g to %g)",
+                     datname, axis, min(d), max(d)))
+      step / 2
+    }
+    hx <- half.cell(x, "longitude")
+    hy <- half.cell(y, "latitude")
+
+    # raster() fills a matrix row by row from the TOP (north) row, while the
+    # transposed netCDF matrix has latitude ascending (south first), hence
+    # the flip afterwards.
     res <-
       raster::raster(
         t(the.data),
-        xmn = min(x),
-        xmx = max(x),
-        ymn = min(y),
-        ymx = max(y),
+        xmn = min(x) - hx,
+        xmx = max(x) + hx,
+        ymn = min(y) - hy,
+        ymx = max(y) + hy,
         crs = sp::CRS(inproj)
       ) %>%
       raster::flip(direction = "y") %>%
