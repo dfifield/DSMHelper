@@ -825,6 +825,34 @@ load.study.areas <- function(path, envir = parent.frame()) {
 #' \code{CLAUDE.md}, and \code{\link{measure.study.area.buffer}} for choosing
 #' the width.
 #'
+#' \strong{ECSAS aerial rows} (Atlantic-DSM issue #216). \code{raw.dat} can be
+#' a combined ship and aerial extraction, \code{ECSASconnect::ECSAS.extract(
+#' survey.type = c("Ship", "Aerial"))} (ECSASconnect >= 0.7.2), each part
+#' prepared by \code{\link{ecsas.survey.rows}} (prefixed IDs, \code{TransectID}
+#' from \code{AerialTransectID}) and then stacked. Aerial surveys record
+#' some things per transect or per sighting that ship surveys record per
+#' watch, and four aerial-only columns are read when present:
+#' \itemize{
+#'   \item \code{TransectSides} (1 or 2) is taken from the data wherever it is
+#'     not \code{NA}; elsewhere the old rule applies (2 for SOMEC aerial, else
+#'     1).
+#'   \item \code{SightingObserver}, \code{SightingGlare},
+#'     \code{SightingSeaState} and \code{ObsAlt} replace the observation's
+#'     \code{ObserverName}, \code{Glare}, \code{SeaState} and
+#'     \code{ObsHeight} wherever they are not \code{NA}: on a two-sided
+#'     aerial survey each side has its own observer and conditions.
+#'   \item \code{DistBegin} and \code{DistEnd} (m) become the observation's
+#'     \code{distbegin} and \code{distend} (km), the edges of its distance
+#'     bin. Ship rows have none, and keep \code{NA}.
+#' }
+#' A watch with no observer (an aerial watch: the observers are per side)
+#' gets \code{NA} for \code{ObserverName}, not the string \code{"NA"}.
+#'
+#' Observations are kept when their watch is kept. Until 0.59.0 they were
+#' clipped again by the watch's start position, which gave the same answer
+#' for watches clipped by start position but would drop every observation of
+#' a watch clipped by its line (\code{line.clip.types}) that starts outside.
+#'
 #' @param raw.dat Data frame of raw ECSAS records.
 #' @param dataset Character string identifying the dataset (e.g.
 #'   \code{"ECSAS"}, \code{"SOMEC"}).
@@ -845,6 +873,14 @@ load.study.areas <- function(path, envir = parent.frame()) {
 #'   fallback was \code{study.area} until issue #77 renamed the polygons; every
 #'   caller in the pipeline passes \code{clip.area} explicitly, so it exists only
 #'   so an interactive call does something sensible.
+#' @param line.clip.types Character vector of \code{SurveyType} values whose
+#'   watches are kept when the straight line from their start to their end
+#'   position crosses \code{clip.area}, rather than when their start position
+#'   is inside it. For ECSAS aerial watches, \code{"Aerial"}: they are short
+#'   (30 s, ~1.5 km) and placed from a GPS track, and along the coast one can
+#'   start over land and end over water. A watch of such a type with no end
+#'   position is clipped by its start. Default \code{character(0)}: every
+#'   watch by its start position, as before.
 #' @return Named list with elements \code{distdata}, \code{watches}, and
 #'   optionally \code{transects}.
 #' @export
@@ -856,7 +892,8 @@ create.survey.data <- function(raw.dat = NULL,
                                saveshp = TRUE,
                                create_transects = FALSE,
                                intransect.only = TRUE,
-                               clip.area = NULL) {
+                               clip.area = NULL,
+                               line.clip.types = character(0)) {
 
   # Fall back to the caller's training study area. Resolved before validation
   # so the assertion reports on what is actually used, whichever it came from.
@@ -884,7 +921,14 @@ create.survey.data <- function(raw.dat = NULL,
     checkmate::check_string(file.prefix),
     add = coll
   )
+  checkmate::assert_character(line.clip.types, any.missing = FALSE, add = coll)
   checkmate::reportAssertions(coll)
+
+  # TransectSides from the data where it has one (ECSAS aerial, per transect,
+  # Atlantic-DSM #216). A column of NA when it has none, so the select below
+  # can always name it; the rule after it fills the NAs as before.
+  if (!"TransectSides" %in% names(raw.dat))
+    raw.dat$TransectSides <- rep(NA_real_, nrow(raw.dat))
 
 
   # create watches
@@ -903,17 +947,24 @@ create.survey.data <- function(raw.dat = NULL,
   if (create_transects)
     keep_cols <- c(keep_cols, c("PlatformDir", "PlatformName", "PlatformSpeed"))
 
+  # The data's own TransectSides rides along as .given_sides so the result
+  # keeps the column order it always had (keep_cols, Sample.Label,
+  # TransectSides); it is dropped once used.
   watches <- raw.dat %>%
-    dplyr::select(dplyr::all_of(keep_cols)) %>%
+    dplyr::select(dplyr::all_of(keep_cols), .given_sides = TransectSides) %>%
     dplyr::mutate(
       Sample.Label = WatchID,
-      # For ECSAS, TransectSides is 1 for ship, and assigned elsewhere in
-      # Extract_data.Rmd for air. For SOMEC, both aerial and ship data pass
-      # through here and all aerial surveys are 2 sided whereas ship are 1.
+      # The data's value where there is one: ECSAS aerial surveys record it per
+      # transect (1 or 2). Otherwise ECSAS ship watches are one-sided, and for
+      # SOMEC, whose ship and aerial data both pass through here, aerial
+      # surveys are two-sided and ship ones one-sided. Numeric throughout, as
+      # the rule always gave.
       TransectSides = dplyr::case_when(
+        !is.na(.given_sides) ~ as.numeric(.given_sides),
         dataset == "SOMEC" & SurveyType == "Aerial" ~ 2,
         .default = 1)
     ) %>%
+    dplyr::select(-.given_sides) %>%
     dplyr::distinct()
 
   # Collapse watches recorded once per observer into a single row, keeping the
@@ -926,7 +977,11 @@ create.survey.data <- function(raw.dat = NULL,
   watches <- watches %>%
     dplyr::group_by(dplyr::across(-ObserverName)) %>%
     dplyr::summarise(
-      ObserverName = paste(unique(ObserverName), collapse = ", "),
+      # NA observers are left out of the list, and a watch with none at all
+      # (ECSAS aerial: observers are per side, on the sightings) gets NA rather
+      # than paste()'s string "NA".
+      ObserverName = if (all(is.na(ObserverName))) NA_character_ else
+        paste(unique(ObserverName[!is.na(ObserverName)]), collapse = ", "),
       .groups = "drop"
     ) %>%
     dplyr::arrange(CruiseID, Sample.Label, ObserverName, Date, StartTime)
@@ -957,12 +1012,53 @@ create.survey.data <- function(raw.dat = NULL,
   # STUDY_AREA_BUFFER_KM where the SubProject sets one - see the roxygen above.
   # Decided in clip.area's own CRS (segProj), the CRS genpredrast and the
   # prediction grid are built in, never in lon/lat (issue #97).
-  watch_pts <- watches %>%
-    sf::st_as_sf(coords = c("LongStart", "LatStart"), crs = sf::st_crs(inproj)) %>%
-    dplyr::select(WatchID) # just keep WatchID
+  #
+  # Each watch is tested by its start position, or, for a survey type in
+  # line.clip.types that has an end position, by the line from start to end
+  # (see the roxygen). by.line marks the rows tested by line; the two sets of
+  # kept IDs are then combined, and the watches filtered in their own order.
+  by.line <- watches$SurveyType %in% line.clip.types &
+    !is.na(watches$LatEnd) & !is.na(watches$LongEnd)
 
-  watches <- watch_pts %>%
+  # Start positions, as sf points in lon/lat; clip.points.to.area() decides
+  # in clip.area's CRS and returns the rows inside.
+  kept.ids <- watches[!by.line, ] %>%
+    sf::st_as_sf(coords = c("LongStart", "LatStart"), crs = sf::st_crs(inproj)) %>%
     clip.points.to.area(clip.area) %>%
+    dplyr::pull(WatchID)
+
+  if (any(by.line)) {
+    # The same refusal as clip.points.to.area(): a straight line is a
+    # different line in lon/lat and in a projection, so decide in segProj.
+    if (isTRUE(sf::st_is_longlat(clip.area)))
+      stop("create.survey.data: clip.area is in a geographic CRS; clip in the ",
+           "analysis CRS (segProj), as for points (#97).")
+    lw <- watches[by.line, ]
+    # One two-vertex LINESTRING per watch, start then end, in lon/lat. Each
+    # vertex is projected on its own by st_transform(), so the line tested is
+    # the straight line in clip.area's CRS, as rmapshaper::ms_clip() of the
+    # projected watch lines tested it in 00.01 before #216.
+    lines <- sf::st_sfc(
+      lapply(seq_len(nrow(lw)), function(i)
+        sf::st_linestring(matrix(c(lw$LongStart[i], lw$LongEnd[i],
+                                   lw$LatStart[i], lw$LatEnd[i]), ncol = 2))),
+      crs = sf::st_crs(inproj)) %>%
+      sf::st_transform(sf::st_crs(clip.area))
+    # st_intersects() gives, per line, the clip.area features it touches; a
+    # line is kept if it touches any.
+    hits <- lengths(sf::st_intersects(lines, clip.area)) > 0
+    kept.ids <- c(kept.ids, lw$WatchID[hits])
+  }
+
+  # Kept watches, in their own order, as start points in clip.area's CRS and
+  # then outproj - the shape this always had (WatchID first, geometry, then
+  # the other columns), so the shapefile and the result are unchanged for
+  # watches clipped by start position.
+  watches <- watches %>%
+    dplyr::filter(WatchID %in% kept.ids) %>%
+    sf::st_as_sf(coords = c("LongStart", "LatStart"), crs = sf::st_crs(inproj)) %>%
+    dplyr::select(WatchID) %>%
+    sf::st_transform(sf::st_crs(clip.area)) %>%
     dplyr::left_join(watches, by = "WatchID") %>%  # add other cols back in
     sf::st_transform(outproj)
 
@@ -1022,12 +1118,36 @@ create.survey.data <- function(raw.dat = NULL,
   # rename columns and select ones of interest
   message("Creating observations...")
 
+  # Per-sighting values (ECSAS aerial, #216): on a two-sided aerial survey
+  # each side has its own observer, glare, sea state and altitude, recorded on
+  # the sighting. Where the sighting has one it replaces the watch-level
+  # column; ship rows have none and are untouched. A factor column gains the
+  # new values as levels.
+  per.sighting <- c(ObserverName = "SightingObserver", Glare = "SightingGlare",
+                    SeaState = "SightingSeaState", ObsHeight = "ObsAlt")
+  for (to in names(per.sighting)) {
+    from <- per.sighting[[to]]
+    if (!from %in% names(raw.dat) || !to %in% names(raw.dat)) next
+    use <- !is.na(raw.dat[[from]])
+    if (!any(use)) next
+    x <- raw.dat[[to]]
+    was.factor <- is.factor(x)
+    if (was.factor) x <- as.character(x)
+    # Subassignment coerces x to the wider type if needed (integer Glare
+    # taking double values becomes double).
+    x[use] <- raw.dat[[from]][use]
+    raw.dat[[to]] <- if (was.factor) factor(x) else x
+  }
+
   obs <- raw.dat %>%
     dplyr::mutate(
       Region.Label = 1,
-      InTransect = dplyr::case_when(InTransect == -1 ~ TRUE,
-                                    InTransect == 0 ~ FALSE,
-                                    TRUE ~ NA),
+      # Access Yes/No (-1/0) as logical; already logical from an aerial-only
+      # extraction.
+      InTransect = if (is.logical(InTransect)) InTransect else
+        dplyr::case_when(InTransect == -1 ~ TRUE,
+                         InTransect == 0 ~ FALSE,
+                         TRUE ~ NA),
       Distance = Distance / 1000
     ) %>%
     dplyr::filter(
@@ -1092,7 +1212,10 @@ create.survey.data <- function(raw.dat = NULL,
       Age,
       Plumage,
       Sex,
-      DistanceCode
+      DistanceCode,
+      # Bin edges (m), where the data has them (ECSAS aerial); turned into
+      # distbegin/distend below and then dropped.
+      dplyr::any_of(c("DistBegin", "DistEnd"))
     ) %>%
     dplyr::mutate(
       Windspeed = dplyr::case_when(
@@ -1109,25 +1232,38 @@ create.survey.data <- function(raw.dat = NULL,
       Visibility = dplyr::case_when(Visibility > 20 ~ 20,
                                     TRUE ~ Visibility),
       FlySwim = as.factor(FlySwim),
-      distbegin = NA_integer_,
-      distend = NA_integer_
+      # The bin edges in km where the data has them (ECSAS aerial), NA
+      # otherwise: ship ddfs use exact distances.
+      distbegin = if ("DistBegin" %in% names(.)) DistBegin / 1000 else NA_integer_,
+      distend = if ("DistEnd" %in% names(.)) DistEnd / 1000 else NA_integer_
     ) %>%
+    dplyr::select(-dplyr::any_of(c("DistBegin", "DistEnd"))) %>%
     droplevels
 
   # Make sure there's still some left
   if (nrow(obs) == 0)
     warning("No observations left after filtering!", immediate. = TRUE)
 
-  # Clip to clip.area, exactly as the watches were above. Unlike the watches
-  # this can come back empty even when the survey type does cover the clip
-  # area, if it simply recorded no in-transect observations inside it.
-  obs_pts <- obs %>%
+  # The observations are already only those of kept watches (the filter on
+  # WatchID above), which is the clip. Until 0.59.0 they were clipped again by
+  # their watch's start position: the same answer for watches clipped by
+  # start, but it would drop every observation of a watch kept by its line
+  # (line.clip.types) that starts outside. They become sf points at the
+  # watch's start, in outproj, the shape they always had (object first,
+  # geometry, then the other columns).
+  #
+  # Joined back on row position, not on object: an ECSAS ship FlockID and an
+  # aerial observation ID are both random Access numbers, so the two survey
+  # types can share one, and a join on it would copy both rows. Unlike the
+  # watches this can come back empty even when the survey type does cover the
+  # clip area, if it simply recorded no in-transect observations inside it.
+  obs$.obs_row <- seq_len(nrow(obs))
+  obs <- obs %>%
     sf::st_as_sf(coords = c("LongStart", "LatStart"), crs = sf::st_crs(inproj)) %>%
-    dplyr::select(object) # just keep object
-
-  obs <- obs_pts %>%
-    clip.points.to.area(clip.area) %>%
-    dplyr::left_join(obs, by = "object") %>%  # add other cols back in
+    dplyr::select(object, .obs_row) %>%
+    sf::st_transform(sf::st_crs(clip.area)) %>%
+    dplyr::left_join(dplyr::select(obs, -object), by = ".obs_row") %>%
+    dplyr::select(-.obs_row) %>%
     sf::st_transform(outproj)
 
   if (nrow(obs) == 0)
@@ -3641,8 +3777,10 @@ report.nc.coverage <- function(folder, pattern = "[.]nc$",
 #'   by \code{ncdf4::ncvar_get()}.
 #' @param datname Character string variable name (e.g. \code{"sst"}); used
 #'   in the plot title.
-#' @param x Numeric vector of longitude coordinates.
-#' @param y Numeric vector of latitude coordinates.
+#' @param x Numeric vector of longitude coordinates: the netCDF's coordinate
+#'   variable, i.e. the cell centres, evenly spaced.
+#' @param y Numeric vector of latitude coordinates (cell centres, evenly
+#'   spaced, ascending: the matrix is flipped so south ends up at the bottom).
 #' @param inproj Projection string or EPSG code for the input data.
 #' @param outproj Target projection for reprojection; ignored when \code{to}
 #'   is supplied.
@@ -3650,7 +3788,11 @@ report.nc.coverage <- function(folder, pattern = "[.]nc$",
 #'   reprojected, resampled, and masked to match it.
 #' @param plot logical(1). Draw the layer (the default, and the only behaviour
 #'   before 0.58.0). \code{FALSE} skips the plot; see \code{\link{import.netCDF}}.
-#' @return A \code{SpatRaster} for the requested time slice.
+#' @return A \code{SpatRaster} for the requested time slice. Its extent runs
+#'   half a cell beyond the outermost centres on every side, so each cell
+#'   centre lies exactly on a netCDF coordinate. Before 0.61.0 the centres
+#'   were used as the edges, which shrank every raster by one cell
+#'   (Atlantic-DSM issue #186).
 #' @export
 create.ncdf.rast <-
   function(the.date,
@@ -3677,13 +3819,49 @@ create.ncdf.rast <-
     if (is.null(the.data))
       stop(paste0("create.ncdf.rast: illegal data dimension: ", dims ))
 
+    # The matrix is [lon, lat] (ncdf4 puts the fastest-varying netCDF
+    # dimension first), so its two sides must match the coordinate vectors.
+    if (!identical(dim(the.data), c(length(x), length(y))))
+      stop(sprintf("create.ncdf.rast: %s is %s but has %d longitudes and %d latitudes",
+                   datname, paste(dim(the.data), collapse = " x "), length(x), length(y)))
+
+    # x and y are the netCDF's coordinate variables, i.e. the CELL CENTRES.
+    # The raster's extent is its outer cell EDGES, half a cell further out on
+    # every side. Until 0.61.0 the centres were passed as the edges, so every
+    # raster was one cell narrower and shorter than its source, its cells
+    # squeezed to fit and shifted by up to half a cell at the edges of the box
+    # (Atlantic-DSM issue #186: about 0.4 km for MUR SST, 0.7 km for ETOPO,
+    # 5-7 km for 0.125 degree altimetry). half.cell() returns half the
+    # spacing, and stops if the spacing is not regular, since a raster can
+    # only represent a regular grid and the old code silently squeezed an
+    # irregular one too.
+    half.cell <- function(v, axis) {
+      if (length(v) < 2)
+        stop(sprintf("create.ncdf.rast: %s has a single %s value; the cell size cannot be inferred",
+                     datname, axis))
+      d <- diff(sort(v))
+      step <- mean(d)
+      # 1% of a cell: netCDF coordinates are often stored as float32, whose
+      # rounding (about 1e-6 degree here) is far below that, while a grid that
+      # is genuinely irregular differs by much more.
+      if (any(abs(d - step) > 0.01 * step))
+        stop(sprintf("create.ncdf.rast: %s's %s spacing is irregular (%g to %g)",
+                     datname, axis, min(d), max(d)))
+      step / 2
+    }
+    hx <- half.cell(x, "longitude")
+    hy <- half.cell(y, "latitude")
+
+    # raster() fills a matrix row by row from the TOP (north) row, while the
+    # transposed netCDF matrix has latitude ascending (south first), hence
+    # the flip afterwards.
     res <-
       raster::raster(
         t(the.data),
-        xmn = min(x),
-        xmx = max(x),
-        ymn = min(y),
-        ymx = max(y),
+        xmn = min(x) - hx,
+        xmx = max(x) + hx,
+        ymn = min(y) - hy,
+        ymx = max(y) + hy,
         crs = sp::CRS(inproj)
       ) %>%
       raster::flip(direction = "y") %>%
