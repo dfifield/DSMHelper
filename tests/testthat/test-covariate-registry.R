@@ -250,3 +250,31 @@ test_that("dynamic.env.covar.names() returns only in_dsm rows, and every row for
                                           do_gradient = c(TRUE, TRUE)), envir = globalenv())
   expect_identical(dynamic.env.covar.names(), c("sst", "sst.g"))
 })
+
+test_that("gap_fill = 'nearest' is accepted for dynamic rows only (0.57.0)", {
+  expect_silent(check.env.covar.spec(spec.row(var_type = "dynamic", gap_fill = "nearest")))
+  expect_error(check.env.covar.spec(spec.row(gap_fill = "nearest")), "dynamic covariates only")
+})
+
+test_that("fill.nearest.cells fills gaps ring by ring and never changes a value", {
+  # 5 x 5 raster with values 1..25 and a 3 x 3 hole in the middle: the ring of
+  # 8 cells is one cell from data, the centre two cells.
+  m <- matrix(as.numeric(1:25), 5, 5)
+  m[2:4, 2:4] <- NA
+  r <- terra::rast(m)
+  one <- fill.nearest.cells(r, passes = 1)
+  # One pass fills the ring but not the centre.
+  expect_equal(one$n.filled, 8)
+  expect_true(is.na(terra::values(one$r)[13]))
+  two <- fill.nearest.cells(r, passes = 2)
+  expect_equal(two$n.filled, 9)
+  expect_false(anyNA(terra::values(two$r)))
+  # Cells that had data are untouched, to the bit.
+  had <- !is.na(terra::values(r))
+  expect_identical(terra::values(two$r)[had], terra::values(r)[had])
+  # A raster with no gaps comes back identical and reports 0.
+  full <- terra::rast(matrix(as.numeric(1:9), 3))
+  f <- fill.nearest.cells(full, passes = 3)
+  expect_equal(f$n.filled, 0)
+  expect_identical(terra::values(f$r), terra::values(full))
+})

@@ -17,7 +17,8 @@ build.covariate.rasters(
   use.cache = FALSE,
   isobath.m = SHELF_BREAK_DEPTH_M,
   margin.km = DIST_SEARCH_MARGIN_KM,
-  make.plots = TRUE
+  make.plots = TRUE,
+  nearest.passes = 3
 )
 }
 \arguments{
@@ -44,6 +45,10 @@ instead of rebuilding them (\code{use.env.raster.cache}).}
 \code{\link{distance.covariate}}.}
 
 \item{make.plots}{Plot each covariate's study-area copy.}
+
+\item{nearest.passes}{For \code{gap_fill = "nearest"} rows: how many cells out
+a gap may be filled from (\code{\link{fill.nearest.cells}}). 3 analysis-grid
+cells (~30 km at 10 km) covers altimetry's coastal mask on Atl IMRP.}
 }
 \value{
 Named list, one element per row: \code{dates}, the

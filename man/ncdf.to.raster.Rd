@@ -4,7 +4,14 @@
 \alias{ncdf.to.raster}
 \title{Convert a NetCDF file to a SpatRaster or RasterLayer}
 \usage{
-ncdf.to.raster(filename, dataset, inproj, outproj = NULL, to = NULL)
+ncdf.to.raster(
+  filename,
+  dataset,
+  inproj,
+  outproj = NULL,
+  to = NULL,
+  plot = TRUE
+)
 }
 \arguments{
 \item{filename}{Path to the NetCDF file.}
@@ -18,6 +25,9 @@ ncdf.to.raster(filename, dataset, inproj, outproj = NULL, to = NULL)
 
 \item{to}{Optional \code{SpatRaster} template for reprojection and
 resampling.}
+
+\item{plot}{logical(1). Plot each layer as it is read (default \code{TRUE});
+passed to \code{\link{create.ncdf.rast}}.}
 }
 \value{
 A named \code{SpatRaster} (one layer per time step, or a single

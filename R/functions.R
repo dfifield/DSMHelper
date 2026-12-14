@@ -3786,6 +3786,8 @@ report.nc.coverage <- function(folder, pattern = "[.]nc$",
 #'   is supplied.
 #' @param to Optional \code{SpatRaster} template; if supplied the result is
 #'   reprojected, resampled, and masked to match it.
+#' @param plot logical(1). Draw the layer (the default, and the only behaviour
+#'   before 0.58.0). \code{FALSE} skips the plot; see \code{\link{import.netCDF}}.
 #' @return A \code{SpatRaster} for the requested time slice. Its extent runs
 #'   half a cell beyond the outermost centres on every side, so each cell
 #'   centre lies exactly on a netCDF coordinate. Before 0.61.0 the centres
@@ -3801,7 +3803,9 @@ create.ncdf.rast <-
            y,
            inproj,
            outproj = NULL,
-           to = NULL) {
+           to = NULL,
+           plot = TRUE) {
+    checkmate::expect_flag(plot)
 
     message(sprintf(
       "Creating %s raster %s",
@@ -3881,7 +3885,14 @@ create.ncdf.rast <-
     # (which is only visible via the search path). A bare plot() on a
     # SpatRaster therefore dies with "invalid type passed to graphics
     # function", even though the identical call works from the console.
-    terra::plot(res, main = paste(datname, the.date))
+    #
+    # The plot is optional since 0.58.0: a registry build reads every month of
+    # several products (well over a thousand layers for chl, sla, eke and sst
+    # together), and inside a knitr render each plot is kept on the graphics
+    # device. On dave_workstation that ran the device out of memory after 2.9 h
+    # ("unable to set or substitute a suitable font"), killing 00.02. The plot
+    # has no effect on the raster returned.
+    if (plot) terra::plot(res, main = paste(datname, the.date))
     res
   }
 
@@ -3900,6 +3911,8 @@ create.ncdf.rast <-
 #' @param outproj Target projection; ignored when \code{to} is supplied.
 #' @param to Optional \code{SpatRaster} template for reprojection and
 #'   resampling.
+#' @param plot logical(1). Plot each layer as it is read (default \code{TRUE});
+#'   passed to \code{\link{create.ncdf.rast}}.
 #' @return A named \code{SpatRaster} (one layer per time step, or a single
 #'   layer for static data).
 #' @export
@@ -3907,7 +3920,9 @@ ncdf.to.raster <- function(filename,
                            dataset,
                            inproj,
                            outproj = NULL,
-                           to = NULL) {
+                           to = NULL,
+                           plot = TRUE) {
+  checkmate::expect_flag(plot)
 
   message(sprintf("Extracting %s from netCDF file: %s", dataset, filename))
 
@@ -3961,7 +3976,8 @@ ncdf.to.raster <- function(filename,
       y = lat,
       inproj = inproj,
       outproj = outproj,
-      to = to
+      to = to,
+      plot = plot     # one plot per time step, or none
     )
 
   # If there was more than one date then stack 'em.
@@ -3997,11 +4013,18 @@ ncdf.to.raster <- function(filename,
 #' @param to Optional \code{SpatRaster} template for reprojection and
 #'   resampling.  When both \code{outproj} and \code{to} are given,
 #'   \code{outproj} is ignored with a warning.
+#' @param plot logical(1). Plot every layer of every file as it is read
+#'   (default \code{TRUE}, the behaviour before 0.58.0). Pass \code{FALSE} when
+#'   reading many layers inside a knitr render: each plot is held on the
+#'   graphics device, and a thousand-odd monthly layers exhausted it
+#'   (\code{\link{read.covariate.source}} passes \code{FALSE}).
 #' @return A \code{SpatRaster} with all layers stacked (or a single
 #'   \code{SpatRaster} when only one file is found).
 #' @export
 import.netCDF <-
-  function(folder, pattern, variable, inproj, outproj = NULL, to = NULL) {
+  function(folder, pattern, variable, inproj, outproj = NULL, to = NULL,
+           plot = TRUE) {
+    checkmate::expect_flag(plot)
 
     files <- list.files(folder, pattern = pattern, full.names = T)
 
@@ -4016,7 +4039,8 @@ import.netCDF <-
           dataset = variable,
           inproj = inproj,
           outproj = outproj,
-          to = to
+          to = to,
+          plot = plot   # handed down to create.ncdf.rast() for each layer
         )
 
       # If only 1 file, just return the first element of the list.
