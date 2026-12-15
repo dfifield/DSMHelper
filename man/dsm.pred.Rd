@@ -4,7 +4,14 @@
 \alias{dsm.pred}
 \title{Generate density predictions from a DSM model}
 \usage{
-dsm.pred(modname, species, mod.res, predgrid, template)
+dsm.pred(
+  modname,
+  species,
+  mod.res,
+  predgrid,
+  template,
+  monthly.covariates = FALSE
+)
 }
 \arguments{
 \item{modname}{Character string model name; used to look up the model in
@@ -20,6 +27,14 @@ The \code{area} column is used as the prediction offset.}
 
 \item{template}{\code{SpatRaster} the rasters are written onto -
 \code{genpredrast}, the lattice \code{predgrid} was cut from.}
+
+\item{monthly.covariates}{Logical. Predict each season month by month, at
+each month's dynamic covariates, weighted by the month's days in the
+season (\code{\link{prediction.rows}}, Atlantic-DSM #200 Part 3)?
+\code{predgrid} must then come from
+\code{create.seasonal.predgrid(monthly.covariates = TRUE)}. Defaults to
+\code{FALSE}: one prediction per season at the season-mean covariates, as
+before. Expects the project global \code{seasons} when \code{TRUE}.}
 }
 \value{
 \code{predgrid} augmented with \code{NHat}, \code{Dens}, and

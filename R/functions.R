@@ -4353,6 +4353,13 @@ dynamic.env.covar.names <- function(){
 #'   normally \code{model$xlevels$platform} for the model being predicted.
 #'   Defaults to \code{unique(ddftype_to_platform)}; see *Getting the platform
 #'   levels right*.
+#' @param monthly.covariates Logical. Keep each dynamic covariate's monthly
+#'   columns (\code{<var>.<month>} and \code{<var>.<month>.sc}) beside its
+#'   season mean, so the grid can be predicted month by month
+#'   (\code{\link{monthly.mixture.rows}}, Atlantic-DSM #200 Part 3)? Defaults
+#'   to \code{FALSE}, which drops them as before. The season means are
+#'   computed either way: \code{\link{assess.extrapolation}} and the shapefile
+#'   use them. The shapefile never gets the monthly columns.
 #' @return \code{sf} data frame with one row per (cell × season × platform)
 #'   combination, containing seasonal mean covariates, with \code{platform} a
 #'   factor whose levels are \code{platform.levels} in the given order. With
@@ -4362,11 +4369,13 @@ dynamic.env.covar.names <- function(){
 create.seasonal.predgrid <- function(species, predgrid,
                                      write.shapefile = TRUE,
                                      replicate.platform = TRUE,
-                                     platform.levels = unique(ddftype_to_platform)) {
+                                     platform.levels = unique(ddftype_to_platform),
+                                     monthly.covariates = FALSE) {
   checkmate::expect_string(species)
   checkmate::expect_class(predgrid, "sf")
   checkmate::expect_flag(write.shapefile)
   checkmate::expect_flag(replicate.platform)
+  checkmate::expect_flag(monthly.covariates)
   checkmate::expect_character(platform.levels, min.len = 1, any.missing = FALSE,
                               unique = TRUE)
 
@@ -4384,17 +4393,26 @@ create.seasonal.predgrid <- function(species, predgrid,
 
   # Get seasonal means for dynamic variables
   match.re <- c("[0-9]$", "[0-9]_sc$")
+  dyn.vars <- dynamic.env.covar.names()
+  # The monthly columns month-by-month prediction needs (#200 Part 3): every
+  # month of every dynamic covariate, value and scaled. Kept only when asked;
+  # every other column ending in a month number is dropped as before.
+  keep.monthly <- if (monthly.covariates)
+    c(outer(dyn.vars, 1:12, paste, sep = "."), paste0(outer(dyn.vars, 1:12, paste, sep = "."), "_sc"))
+  else character(0)
   p.geom <- sf::st_geometry(ret) # save geometry
   ret <- season.names %>%
     purrr::map_dfr(
       get.seas.mean,
       season.spec = season.spec,
       dat = sf::st_drop_geometry(ret),
-      dyn.vars = dynamic.env.covar.names()
+      dyn.vars = dyn.vars
     ) %>%
     # Remove monthly values from predgrid to make it smaller now that we have
     # seasonal means computed, add area, and make back into sf object.
-    dplyr::select(!dplyr::matches(match.re)) %>%
+    # dplyr::any_of(keep.monthly) is the exception for month-by-month
+    # prediction; with monthly.covariates = FALSE it is empty.
+    dplyr::select(!(dplyr::matches(match.re) & !dplyr::any_of(keep.monthly))) %>%
     cbind(p.geom) %>% # add geometry back in
     sf::st_sf()
 
@@ -4406,8 +4424,12 @@ create.seasonal.predgrid <- function(species, predgrid,
   # Save the seasonal prediction grid for GIS mapping. When doing multiple
   # species, there will be a separate predgrid for each species since it's
   # possible for the season boundaries to be species specific.
+  # The monthly columns stay out of the shapefile: it is for mapping the
+  # season means, and 96 more fields would be truncated to 10 characters
+  # (sst.g.12.sc) and collide.
+  monthly.cols <- intersect(names(ret), gsub("_sc", ".sc", keep.monthly, fixed = TRUE))
   if (write.shapefile)
-    sf::st_write(ret,
+    sf::st_write(dplyr::select(ret, !dplyr::any_of(monthly.cols)),
                  dsn = ShapeDir,
                  layer = paste0(species, "_predgrid.shp"),
                  driver = "ESRI Shapefile",
@@ -11209,6 +11231,13 @@ check.platform.combination <- function(model, tolerance = 0.15) {
 #'   The \code{area} column is used as the prediction offset.
 #' @param template \code{SpatRaster} the rasters are written onto -
 #'   \code{genpredrast}, the lattice \code{predgrid} was cut from.
+#' @param monthly.covariates Logical. Predict each season month by month, at
+#'   each month's dynamic covariates, weighted by the month's days in the
+#'   season (\code{\link{prediction.rows}}, Atlantic-DSM #200 Part 3)?
+#'   \code{predgrid} must then come from
+#'   \code{create.seasonal.predgrid(monthly.covariates = TRUE)}. Defaults to
+#'   \code{FALSE}: one prediction per season at the season-mean covariates, as
+#'   before. Expects the project global \code{seasons} when \code{TRUE}.
 #' @return \code{predgrid} augmented with \code{NHat}, \code{Dens}, and
 #'   \code{subset} columns, with rows for each platform level plus a
 #'   \code{"Combined"} set.
@@ -11218,8 +11247,10 @@ dsm.pred <-
            species,
            mod.res,
            predgrid,
-           template) {
+           template,
+           monthly.covariates = FALSE) {
     checkmate::expect_class(template, "SpatRaster")
+    checkmate::expect_flag(monthly.covariates)
 
     message(sprintf("Predicting %s for dsm model %s", species,
                     modname))
@@ -11309,29 +11340,32 @@ dsm.pred <-
     # this reaches the right place. It is a no-op for a model that was fitted
     # without discrete (e.g. via dsm.options$exact.refit), which is
     # the other, broader way to get the same guarantee.
-    # A model with the harbour term (#173, DSMHelper 0.51.0) predicts each
-    # cell as the exact mixture (1 - s) x N(harbour = 0) + s x N(harbour = 1),
-    # s being the cell's harbour.share. harbour.mixture.rows() writes it as the
-    # grid's rows with their area scaled to 1 - s (harbour = 0), plus a copy
-    # with area x s (harbour = 1) for each partly-harbour cell; rowsum() over
-    # source.row adds each copy back into its own row, in row order. The same
-    # rows go to get.per.cell.var() in 04.00, so prediction and variance
-    # agree. A model without the term predicts exactly as before.
-    if (model.uses.harbour(model)) {
-      if (is.null(ret$harbour.share))
-        stop("dsm.pred: model '", modname, "' has the harbour term but predgrid has no ",
-             "harbour.share column; re-run 00.03 after 00.01 has written the ports")
-      mix <- harbour.mixture.rows(ret, ret$area)
-      n_rows <- predict(model, newdata = mix$df, off.set = mix$off.set, discrete = FALSE)
-      nhat <- rowsum(as.numeric(n_rows), mix$source.row, reorder = TRUE)[, 1]
-      stopifnot(length(nhat) == nrow(ret))
-      ret <- ret %>% dplyr::mutate(NHat = unname(nhat), Dens = NHat / area)
-    } else {
-      ret <- ret %>%
-        dplyr::mutate(NHat = predict(model, newdata=ret, off.set=ret$area,
-                                     discrete = FALSE),
-                      Dens = NHat/area)
-    }
+    # The rows the model is predicted on come from prediction.rows(), which
+    # 04.00 also uses, so prediction and variance are made of the same rows:
+    #  - month by month (#200 Part 3, DSMHelper 0.64.0): each cell x season x
+    #    platform row becomes one row per month of its season, at that month's
+    #    sst / sst.g, with the area scaled by the month's share of the season's
+    #    days. Summed, that is the day-weighted average of the monthly
+    #    abundances, where a single prediction at the season-mean covariates is
+    #    not (exp() is convex; see R/monthly_prediction.R);
+    #  - the harbour mixture (#173, DSMHelper 0.51.0): a cell with harbour
+    #    share s is (1 - s) of its area at harbour = 0 plus s at harbour = 1.
+    # With neither, the rows are the grid itself and this is the plain
+    # predict() it used to be. rowsum() over source.row adds each row's
+    # pieces back into it, in row order.
+    rows <- prediction.rows(model, ret, ret$area,
+                            monthly = monthly.covariates,
+                            season.spec = if (monthly.covariates) seasons[[species]],
+                            dyn.vars = if (monthly.covariates) dynamic.env.covar.names())
+    if (monthly.covariates || model.uses.harbour(model))
+      message(sprintf("dsm.pred: %d grid rows predicted as %d rows (%s)", nrow(ret), nrow(rows$df),
+                      paste(c(if (monthly.covariates) "month by month",
+                              if (model.uses.harbour(model)) "harbour mixture"), collapse = " + ")))
+    n_rows <- predict(model, newdata = rows$df, off.set = rows$off.set, discrete = FALSE)
+    nhat <- rowsum(as.numeric(n_rows), rows$source.row, reorder = TRUE)[, 1]
+    stopifnot(length(nhat) == nrow(ret))
+    ret <- ret %>% dplyr::mutate(NHat = unname(nhat), Dens = NHat / area)
+    rm(rows, n_rows)
 
     # Create summed (ie Combined Nhat) across all levels of platform.
     ret <- ret %>%
