@@ -9,7 +9,8 @@ create.seasonal.predgrid(
   predgrid,
   write.shapefile = TRUE,
   replicate.platform = TRUE,
-  platform.levels = unique(ddftype_to_platform)
+  platform.levels = unique(ddftype_to_platform),
+  monthly.covariates = FALSE
 )
 }
 \arguments{
@@ -28,6 +29,14 @@ level, adding a \code{platform} column? Defaults to \code{TRUE}.}
 normally \code{model$xlevels$platform} for the model being predicted.
 Defaults to \code{unique(ddftype_to_platform)}; see \emph{Getting the platform
 levels right}.}
+
+\item{monthly.covariates}{Logical. Keep each dynamic covariate's monthly
+columns (\code{<var>.<month>} and \code{<var>.<month>.sc}) beside its
+season mean, so the grid can be predicted month by month
+(\code{\link{monthly.mixture.rows}}, Atlantic-DSM #200 Part 3)? Defaults
+to \code{FALSE}, which drops them as before. The season means are
+computed either way: \code{\link{assess.extrapolation}} and the shapefile
+use them. The shapefile never gets the monthly columns.}
 }
 \value{
 \code{sf} data frame with one row per (cell × season × platform)
