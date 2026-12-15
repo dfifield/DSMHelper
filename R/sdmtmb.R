@@ -593,7 +593,24 @@ fix.separated.coefs <- function(X, y, params, start, map, sep.value = -20) {
 #'   within one cross-validation fold.
 #' @param spatial.varying The `spatial_varying` formula: one Matern field per
 #'   column of its model matrix. `~ 0 + Season` (the default) is one field per
-#'   season; set per model in `sdmtmb.mod.specs`.
+#'   season; set per model in `sdmtmb.mod.specs`. `NULL` for none (a model
+#'   whose fields are `spatial` and `spatiotemporal` instead).
+#' @param time Column indexing sdmTMB's time steps: `"season_num"` (the
+#'   default, the seasons, which [get.sdmtmb.surface()]'s totals are by), or
+#'   e.g. a month index for a model with one field per month (#224).
+#' @param spatial,spatiotemporal sdmTMB's `spatial` (`"on"`/`"off"`) and
+#'   `spatiotemporal` (`"off"`, `"iid"`, `"ar1"`, `"rw"`) fields. Both `"off"`
+#'   by default: every current model's fields come from `spatial.varying`.
+#'   `spatial = "on"`, `spatiotemporal = "ar1"` with a month `time` gives a
+#'   field shared by the whole year plus one per month, each correlated with
+#'   the month before (#224).
+#' @param time.varying,time.varying.type sdmTMB's `time_varying` formula
+#'   (coefficients that change from one time step to the next) and its
+#'   `time_varying_type` (`"rw"`, `"rw0"` or `"ar1"`). `NULL` (the default):
+#'   none.
+#' @param extra.time Time steps with no data to add (sdmTMB's `extra_time`),
+#'   so a month with no survey still gets a field to predict from. `NULL`:
+#'   none.
 #' @param nthreads TMB threads (`sdmTMBcontrol(parallel = )`).
 #' @return The fitted `sdmTMB`, with attributes `fit_min` (minutes, all fits
 #'   included), `refit_note` (`NULL` if no refit), `fixed_coefs` (see
@@ -611,7 +628,10 @@ fit.sdmtmb.dsm <- function(formula, dat, mesh, family = "tw", range.km,
                            collapsed.field.sd = 1e-2,
                            fix.separated = TRUE, separated.coef = -20,
                            previous.fit = NULL, warm.start = NULL,
-                           spatial.varying = ~ 0 + Season, nthreads = 1L) {
+                           spatial.varying = ~ 0 + Season, time = "season_num",
+                           spatial = "off", spatiotemporal = "off",
+                           time.varying = NULL, time.varying.type = "rw0",
+                           extra.time = NULL, nthreads = 1L) {
   check.sdmtmb.installed("sdmTMB")
   checkmate::expect_formula(formula)
   checkmate::expect_data_frame(dat)
@@ -631,7 +651,14 @@ fit.sdmtmb.dsm <- function(formula, dat, mesh, family = "tw", range.km,
   # would be ambiguous about whose map applies, so refuse both at once.
   if (!is.null(previous.fit) && !is.null(warm.start))
     stop("give previous.fit or warm.start, not both")
-  checkmate::expect_formula(spatial.varying)
+  checkmate::expect_formula(spatial.varying, null.ok = TRUE)
+  checkmate::expect_string(time)
+  checkmate::expect_names(names(dat), must.include = time)
+  checkmate::expect_choice(spatial, c("on", "off"))
+  checkmate::expect_choice(spatiotemporal, c("off", "iid", "ar1", "rw"))
+  checkmate::expect_formula(time.varying, null.ok = TRUE)
+  checkmate::expect_choice(time.varying.type, c("rw", "rw0", "ar1"))
+  checkmate::expect_numeric(extra.time, any.missing = FALSE, null.ok = TRUE)
   checkmate::expect_count(nthreads, positive = TRUE)
   # Timed from here, so fit_min includes the build and any refit.
   t0 <- Sys.time()
@@ -650,8 +677,10 @@ fit.sdmtmb.dsm <- function(formula, dat, mesh, family = "tw", range.km,
   # ln_kappa = log(sqrt(8) / range.km).
   # ln_kappa is a 2 x n_comp matrix: row 1 for the spatial field (which here
   # is also what the spatial_varying fields use), row 2 for the spatiotemporal
-  # field (switched off here, but the parameter still exists). Both rows are
-  # given the fixed value and mapped to NA, so neither is estimated.
+  # field (off unless `spatiotemporal` is set, but the parameter always
+  # exists). Both rows are given the fixed value and mapped to NA, so neither
+  # is estimated: a month model's monthly fields get the same range as its
+  # year-round field.
   # range.km = NULL leaves start and map empty: ln_kappa is then estimated
   # from sdmTMB's default start (the #142 free-range candidates). The smooth
   # fixes below add to these lists, and work the same on empty ones.
@@ -688,14 +717,27 @@ fit.sdmtmb.dsm <- function(formula, dat, mesh, family = "tw", range.km,
   #    each season has its own independent spatial surface. This replaces
   #    mgcv's s(x, y, by = Season);
   #  - time = "season_num": indexes the seasons for get_index();
+  #  (all three are the defaults; the #224 month model instead sets time to a
+  #  month index, spatial = "on" and spatiotemporal = "ar1": a year-round
+  #  field plus one field per month, each correlated with the month before,
+  #  and spatial_varying = NULL. time_varying lets coefficients wander from
+  #  month to month, and extra_time adds months with no data. Those two are
+  #  passed only when given, so every existing model's call is unchanged);
   #  - do_fit = FALSE builds the TMB inputs without optimising (seconds),
   #    which is used below to read the smooths' layout;
   #  - parallel: TMB's OpenMP threads.
   fit.it <- function(start, map, do.fit = TRUE) {
     args <- list(formula = formula, data = dat, mesh = mesh, family = sdmtmb.family(family),
-                 offset = offset, time = "season_num", spatial = "off", spatiotemporal = "off",
+                 offset = offset, time = time, spatial = spatial, spatiotemporal = spatiotemporal,
                  spatial_varying = spatial.varying, do_fit = do.fit,
                  control = sdmTMB::sdmTMBcontrol(start = start, map = map, parallel = nthreads))
+    # Only when given: leaving them out is sdmTMB's own default, so a model
+    # without them builds exactly as it did before these arguments existed.
+    if (!is.null(time.varying)) {
+      args$time_varying <- time.varying
+      args$time_varying_type <- time.varying.type
+    }
+    if (!is.null(extra.time)) args$extra_time <- extra.time
     # Warm start: previous_fit makes sdmTMB start every parameter, fixed and
     # random, at that fit's estimates. Used by the detection-function
     # uncertainty refits, where only the response changes slightly. Not for
@@ -935,7 +977,12 @@ fit.sdmtmb.dsm <- function(formula, dat, mesh, family = "tw", range.km,
 #'   `x` and `y`.
 #' @param nsim Number of draws; 0 for none.
 #' @param bias.correct Which `get_index()` totals to compute: any of `TRUE`
-#'   and `FALSE`.
+#'   and `FALSE`, or `logical(0)` for none. None skips `get_index()`, which
+#'   rebuilds the TMB model over the whole grid, when only the per-cell values
+#'   are wanted: `totals$N`, `se_log`, `N_plain`, `se_log_plain` and
+#'   `cells$N_rescaled` are then `NA`. Needed for a model whose `time` is not
+#'   the seasons (a month model, #224), where `get_index()`'s totals are per
+#'   month and cannot be labelled by season.
 #' @return List: `cells` (the grid's cell id, `Season`, `N`, `N_rescaled`,
 #'   `N_so`, `lo`, `hi`), `totals` (per season: `N` and `se_log`
 #'   bias-corrected, `N_plain` and `se_log_plain`, `N_median_sum`, `N_so_sum`,
@@ -956,7 +1003,8 @@ get.sdmtmb.surface <- function(fit, grid, season.levels, cell.col = NULL, nsim =
                           disjunct.from = "platform")
   checkmate::expect_character(season.levels, min.len = 1, unique = TRUE)
   checkmate::expect_count(nsim)
-  checkmate::expect_logical(bias.correct, any.missing = FALSE, min.len = 1, unique = TRUE)
+  # min.len 0: an empty vector means no season totals at all (see below).
+  checkmate::expect_logical(bias.correct, any.missing = FALSE, min.len = 0, unique = TRUE)
   t0 <- Sys.time()
 
   # ---- Replicate the grid over platform levels ----
@@ -1198,8 +1246,9 @@ get.sdmtmb.surface <- function(fit, grid, season.levels, cell.col = NULL, nsim =
     for (cl in intersect(c("est", "lwr", "upr"), names(ix))) ix[[cl]] <- ix[[cl]] * unname(re_ratio[ix$Season])
     ix
   }
-  # Each version only if asked for (bias.correct can hold TRUE, FALSE or both);
-  # an index not asked for, or one that failed, is NULL.
+  # Each version only if asked for (bias.correct can hold TRUE, FALSE, both,
+  # or neither: logical(0) skips get_index() altogether); an index not asked
+  # for, or one that failed, is NULL, and its totals columns are NA.
   ix_bc <- if (TRUE %in% bias.correct) step("get_index bias-corrected", index(TRUE))
   ix_plain <- if (FALSE %in% bias.correct) step("get_index", index(FALSE))
 
