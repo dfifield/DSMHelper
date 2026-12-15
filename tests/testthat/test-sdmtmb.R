@@ -201,6 +201,43 @@ test_that("the surface sums platform levels the way get_index does", {
   expect_true(all(is.na(s0$cells$N_so)))
   expect_error(get.sdmtmb.surface(fit_tw, transform(grid, platform = "WD"), seasons), "platform")
   expect_error(get.sdmtmb.surface(fit_tw, rbind(grid, grid[1, ]), seasons, cell.col = "cell"), "more than one row")
+  # bias.correct = logical(0) (0.63.0): cells only, get_index() never runs;
+  # the cells are those of the plain call, the totals from get_index() NA.
+  s_none <- get.sdmtmb.surface(fit_tw, grid, seasons, cell.col = "cell", bias.correct = logical(0))
+  expect_equal(s_none$cells$N, s0$cells$N, tolerance = 1e-12)
+  expect_true(all(is.na(s_none$totals$N)) && all(is.na(s_none$totals$N_plain)))
+  expect_true(all(is.na(s_none$cells$N_rescaled)))
+  expect_equal(s_none$totals$N_median_sum, s0$totals$N_median_sum, tolerance = 1e-12)
+})
+
+test_that("year-round and AR1 time-step fields replace spatial.varying (0.63.0, Atlantic-DSM #224)", {
+  # The #224 month model's shape, on this data's seasons as the time steps: a
+  # field shared by every step (spatial = "on") plus one per step, each
+  # correlated with the step before (spatiotemporal = "ar1"), no
+  # spatial_varying fields, a coefficient that wanders from step to step
+  # (time_varying), and one extra step with no data (extra_time).
+  dd <- dat
+  dd$depth.sc <- as.numeric(scale(dd$depth))
+  f2 <- fit.sdmtmb.dsm(sdmtmb.dsm.formula("depth"), dd, mesh, "tw", range.km = 60,
+                       spatial.varying = NULL, spatial = "on", spatiotemporal = "ar1",
+                       time.varying = ~ 0 + depth.sc, time.varying.type = "ar1",
+                       extra.time = 5L)
+  expect_identical(as.character(f2$spatial), "on")
+  expect_identical(as.character(f2$spatiotemporal), "ar1")
+  expect_true(5L %in% f2$extra_time)
+  # No spatial_varying fields at all.
+  expect_identical(ncol(f2$tmb_data$z_i), 0L)
+  # Both field rows keep the fixed range, so every reported range is 60 km.
+  rp <- as.data.frame(sdmTMB::tidy(f2, "ran_pars"))
+  expect_equal(rp$estimate[rp$term == "range"], rep(60, sum(rp$term == "range")), tolerance = 1e-6)
+  expect_true("rho" %in% rp$term)
+  # The time-varying slope: one value per time step, data steps and extra.
+  expect_identical(nrow(f2$parlist$b_rw_t), 5L)
+  # Without the new arguments the call is unchanged: same model as fit_tw.
+  expect_equal(as.numeric(stats::logLik(fit.sdmtmb.dsm(sdmtmb.dsm.formula("depth"), dat, mesh, "tw",
+                                                       range.km = 60, time = "season_num",
+                                                       spatial = "off", spatiotemporal = "off"))),
+               as.numeric(stats::logLik(fit_tw)), tolerance = 1e-8)
 })
 
 test_that("delta-lognormal: the positive part's smooths are fixed off", {

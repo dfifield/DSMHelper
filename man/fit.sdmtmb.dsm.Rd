@@ -20,6 +20,12 @@ fit.sdmtmb.dsm(
   previous.fit = NULL,
   warm.start = NULL,
   spatial.varying = ~0 + Season,
+  time = "season_num",
+  spatial = "off",
+  spatiotemporal = "off",
+  time.varying = NULL,
+  time.varying.type = "rw0",
+  extra.time = NULL,
   nthreads = 1L
 )
 }
@@ -73,7 +79,28 @@ within one cross-validation fold.}
 
 \item{spatial.varying}{The \code{spatial_varying} formula: one Matern field per
 column of its model matrix. \code{~ 0 + Season} (the default) is one field per
-season; set per model in \code{sdmtmb.mod.specs}.}
+season; set per model in \code{sdmtmb.mod.specs}. \code{NULL} for none (a model
+whose fields are \code{spatial} and \code{spatiotemporal} instead).}
+
+\item{time}{Column indexing sdmTMB's time steps: \code{"season_num"} (the
+default, the seasons, which \code{\link[=get.sdmtmb.surface]{get.sdmtmb.surface()}}'s totals are by), or
+e.g. a month index for a model with one field per month (#224).}
+
+\item{spatial, spatiotemporal}{sdmTMB's \code{spatial} (\code{"on"}/\code{"off"}) and
+\code{spatiotemporal} (\code{"off"}, \code{"iid"}, \code{"ar1"}, \code{"rw"}) fields. Both \code{"off"}
+by default: every current model's fields come from \code{spatial.varying}.
+\code{spatial = "on"}, \code{spatiotemporal = "ar1"} with a month \code{time} gives a
+field shared by the whole year plus one per month, each correlated with
+the month before (#224).}
+
+\item{time.varying, time.varying.type}{sdmTMB's \code{time_varying} formula
+(coefficients that change from one time step to the next) and its
+\code{time_varying_type} (\code{"rw"}, \code{"rw0"} or \code{"ar1"}). \code{NULL} (the default):
+none.}
+
+\item{extra.time}{Time steps with no data to add (sdmTMB's \code{extra_time}),
+so a month with no survey still gets a field to predict from. \code{NULL}:
+none.}
 
 \item{nthreads}{TMB threads (\code{sdmTMBcontrol(parallel = )}).}
 }

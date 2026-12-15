@@ -28,7 +28,12 @@ fishing-affected species.}
 \item{nsim}{Number of draws; 0 for none.}
 
 \item{bias.correct}{Which \code{get_index()} totals to compute: any of \code{TRUE}
-and \code{FALSE}.}
+and \code{FALSE}, or \code{logical(0)} for none. None skips \code{get_index()}, which
+rebuilds the TMB model over the whole grid, when only the per-cell values
+are wanted: \code{totals$N}, \code{se_log}, \code{N_plain}, \code{se_log_plain} and
+\code{cells$N_rescaled} are then \code{NA}. Needed for a model whose \code{time} is not
+the seasons (a month model, #224), where \code{get_index()}'s totals are per
+month and cannot be labelled by season.}
 }
 \value{
 List: \code{cells} (the grid's cell id, \code{Season}, \code{N}, \code{N_rescaled},
