@@ -2097,6 +2097,32 @@ do.det.fcn.spec <- function(df.spec,
   behav <- get.behav(df.spec.nm)
   dist_type <- get.dist_type(df.spec.nm)
 
+  # Pooling (0.65.0, Atlantic-DSM #207 and #234). A distance ddftype with too
+  # few detections of its own can be fitted to a larger pool of sightings:
+  #   - pool.behav = TRUE: both behaviours (water and flying) of this survey
+  #     type, with `behaviour` offered as a candidate covariate;
+  #   - pool.groups: other species groups' sightings of this survey type (e.g.
+  #     LTDU borrowing COEI's aerial sightings), with `spgrp` offered as a
+  #     candidate covariate.
+  # The pooled model is then used for this ddftype's own sightings only (see
+  # the end of this function), each with the detection probability the model
+  # gives it. Both fields are set by apply.ddf.pools() from the SubProject's
+  # DDF_POOLS table. A spec without them, or an _N ddftype (strip, nothing is
+  # fitted), pools nothing, so every existing spec behaves exactly as before.
+  pool.behav <- isTRUE(df.spec$pool.behav) && dist_type == "D"
+  pool.groups <- if (dist_type == "D")
+    setdiff(as.character(stats::na.omit(df.spec$pool.groups)), species) else character(0)
+  pooled <- pool.behav || length(pool.groups) > 0
+  # The behaviours and species groups whose sightings the fit uses. This
+  # species comes first, so a code listed in two groups counts as this one's.
+  fit.behavs <- if (pool.behav) c("W", "F") else behav
+  fit.groups <- c(species, pool.groups)
+  unknown.groups <- setdiff(fit.groups, names(spec.grps))
+  if (length(unknown.groups) > 0)
+    stop("do.det.fcn.spec: pool.groups for ", species, " ", df.spec.nm,
+         " names group(s) not in spec.grps: ", paste(unknown.groups, collapse = ", "))
+  fit.alphas <- unique(unlist(spec.grps[fit.groups], use.names = FALSE))
+
   message(sprintf(
     "Doing %s, %s, for (%s, %s, %s, %s) ",
     species,
@@ -2161,8 +2187,10 @@ do.det.fcn.spec <- function(df.spec,
       # fixed. Behaviour is unchanged; the code no longer claims to filter
       # on something it does not.
       SurveyType == platform_class,
-      FlySwim == behav,
-      Alpha %in% spec.grps[[species]],
+      # Unpooled, these are this ddftype's own behaviour and this species
+      # group's own codes, exactly as before 0.65.0.
+      FlySwim %in% fit.behavs,
+      Alpha %in% fit.alphas,
       DistType == "Perp.",
       # Only use obs with perp. distances.
       !is.na(distance)
@@ -2172,6 +2200,37 @@ do.det.fcn.spec <- function(df.spec,
 
   # assign season
   distdata <- assign.season(distdata, seasons[[species]])
+
+  # Pooled fits get two factor covariates and, where the pool really holds
+  # more than one level, a candidate group for each, so the candidates include
+  # models with and without it (gen.form.N() combines the groups). They are new
+  # columns rather than FlySwim/Alpha recoded, because fitted.distdata from
+  # every spec is later stacked with bind_rows() and FlySwim must keep one type.
+  #   behaviour: W or F, levels in that order (water is the reference);
+  #   spgrp:     the species group each sighting's code belongs to, levels in
+  #              fit.groups order (this species is the reference).
+  if (pooled) {
+    distdata$behaviour <- factor(distdata$FlySwim, levels = c("W", "F"))
+    grp.of <- purrr::map_chr(distdata$Alpha, function(a)
+      fit.groups[purrr::detect_index(fit.groups, function(g) a %in% spec.grps[[g]])])
+    distdata$spgrp <- factor(grp.of, levels = fit.groups)
+    extra <- list()
+    if (pool.behav && dplyr::n_distinct(distdata$behaviour) > 1)
+      extra <- c(extra, list("behaviour"))
+    if (length(pool.groups) > 0 && dplyr::n_distinct(distdata$spgrp) > 1)
+      extra <- c(extra, list("spgrp"))
+    # Only the candidate list is extended; the final formula is whatever 01.02
+    # chose from those candidates, so it may or may not contain either term.
+    df.spec$candidate.covars <- c(df.spec$candidate.covars, extra)
+    message(sprintf(
+      "do.det.fcn.spec: %s %s pooled: %d sightings (%s), from behaviour(s) %s and group(s) %s.",
+      species, df.spec.nm, nrow(distdata),
+      paste(sprintf("%s %s %d", rep(levels(distdata$spgrp), each = 2),
+                    rep(c("W", "F"), times = nlevels(distdata$spgrp)),
+                    as.vector(t(table(distdata$spgrp, distdata$behaviour)))),
+            collapse = ", "),
+      paste(fit.behavs, collapse = "+"), paste(fit.groups, collapse = "+")))
+  }
 
   # # XXXX should make dynamic instead of relying on a static list.
   if (isTRUE(df.spec$remove.fishing))
@@ -2247,6 +2306,18 @@ do.det.fcn.spec <- function(df.spec,
     if (do.final.only) {
       df.spec$fitted.model <- res$df_final
       df.spec$fitted.distdata <- res$distdata
+      # A pooled model was fitted to other behaviours' or groups' sightings
+      # too, but this ddftype carries only its own into create.dsm.data():
+      # otherwise a sighting fitted by both the W and the F spec would be
+      # counted twice, and a borrowed group's sightings would be counted as
+      # this species. Each keeps the detection probability (detProb, adjSize)
+      # the pooled model gave it. dsm() later looks p up in the model's own
+      # $fitted by object ID, which holds every pooled sighting, so the
+      # subset is found there too.
+      if (pooled)
+        df.spec$fitted.distdata <- dplyr::filter(df.spec$fitted.distdata,
+                                                 FlySwim == behav,
+                                                 Alpha %in% spec.grps[[species]])
       # ddftype combines info on platform_class (aerial, ship) and behav(W, F, S).
       df.spec$ddftype <- substr(platform_class, 1, 1) %>% # "S" or "A"
         paste0(behav, dist_type) %>%
@@ -6077,12 +6148,102 @@ init.df.mod.list <- function(saveit = FALSE) {
   df.mod.list %<>%
     purrr::map( ~ purrr::imap(., set.def.df.spec.values))
 
+  # Detection-function pooling (0.65.0): a SubProject that defines DDF_POOLS
+  # gets its pool.behav/pool.groups fields written into the matching distance
+  # specs. A SubProject without the table is unchanged.
+  if (exists("DDF_POOLS"))
+    df.mod.list <- apply.ddf.pools(df.mod.list, get("DDF_POOLS"))
+
   # Sometimes we want to save it (ie if it didn't already exist) but other times
   # we're just called to return a initial structure that can be modified (eg in
   # 01.02_Create_final_ddf_model_specs.Rmd)
   if (saveit)
     save(df.mod.list, file = dfModlistLoc)
 
+  df.mod.list
+}
+
+#' Write a SubProject's detection-function pooling table into its ddf specs
+#'
+#' Sets the \code{pool.behav} and \code{pool.groups} fields that
+#' \code{\link{do.det.fcn.spec}} reads (0.65.0, Atlantic-DSM #207 and #234).
+#' Each row of \code{pools} names one species group and survey type, and
+#' applies to that group's two \emph{distance} specs for the survey type
+#' (water and flying, \code{ECSAS_<survey>_W_D} and \code{_F_D}); the
+#' no-distance (\code{_N}) strip specs are never pooled.
+#'
+#' Why both behaviours get the same row: a pooled fit uses both behaviours'
+#' sightings, so it is the same model whichever of the two specs fits it, and
+#' each spec then keeps only its own behaviour's sightings. Pooling only the
+#' thin one would leave the other with a separate model of the same birds.
+#'
+#' @param df.mod.list Named list of ddf spec lists, one per species group, as
+#'   built by \code{\link{init.df.mod.list}}.
+#' @param pools Data frame with one row per species group and survey type:
+#'   \describe{
+#'     \item{species}{Species group name, as in \code{spec.grps}.}
+#'     \item{survey}{\code{"Ship"} or \code{"Aerial"}.}
+#'     \item{pool_behaviour}{\code{TRUE} to fit water and flying sightings
+#'       together, with \code{behaviour} as a candidate covariate.}
+#'     \item{borrow_from}{\code{NA}, or a comma-separated list of other
+#'       species groups whose sightings of this survey type join the fit, with
+#'       \code{spgrp} as a candidate covariate.}
+#'   }
+#'   A zero-row table pools nothing.
+#' @return \code{df.mod.list} with the two fields set on the named specs. Every
+#'   other spec gets \code{pool.behav = FALSE} and \code{pool.groups = NULL},
+#'   so the fields always exist.
+#' @export
+apply.ddf.pools <- function(df.mod.list, pools) {
+  checkmate::assert_list(df.mod.list, names = "named")
+  checkmate::assert_data_frame(pools)
+  checkmate::assert_names(names(pools), must.include = c("species", "survey",
+                                                         "pool_behaviour", "borrow_from"))
+  checkmate::assert_character(pools$species, any.missing = FALSE)
+  checkmate::assert_subset(pools$survey, c("Ship", "Aerial"))
+  checkmate::assert_logical(pools$pool_behaviour, any.missing = FALSE)
+
+  # Every spec starts unpooled, so the fields exist on all of them and
+  # prune.df.mod.list()'s field-name check sees one consistent set.
+  df.mod.list <- purrr::map(df.mod.list, function(sp) purrr::map(sp, function(spec) {
+    spec$pool.behav <- FALSE
+    spec["pool.groups"] <- list(NULL)
+    spec
+  }))
+  if (nrow(pools) == 0) return(df.mod.list)
+
+  # One row per species x survey: two rows for the same pair would leave the
+  # result depending on row order.
+  dup <- duplicated(pools[c("species", "survey")])
+  if (any(dup))
+    stop("apply.ddf.pools: duplicate species x survey row(s): ",
+         paste(pools$species[dup], pools$survey[dup], collapse = "; "))
+
+  for (i in seq_len(nrow(pools))) {
+    sp <- pools$species[i]
+    # A row for a group this SubProject does not have is an error rather than
+    # skipped: it is most likely a typo, and skipping it would silently leave
+    # that group unpooled.
+    if (!sp %in% names(df.mod.list))
+      stop("apply.ddf.pools: species group '", sp, "' is not in the ddf spec list")
+    # borrow_from: NA or "" means none; otherwise split on commas and trim.
+    borrow <- pools$borrow_from[i]
+    borrow <- if (is.na(borrow) || !nzchar(trimws(borrow))) character(0) else
+      trimws(strsplit(borrow, ",", fixed = TRUE)[[1]])
+    unknown <- setdiff(borrow, names(df.mod.list))
+    if (length(unknown) > 0)
+      stop("apply.ddf.pools: '", sp, "' borrows from unknown group(s): ",
+           paste(unknown, collapse = ", "))
+    # The two distance specs of this survey type, where they exist (a
+    # SubProject with no aerial effort has had its aerial specs pruned).
+    nms <- intersect(paste("ECSAS", pools$survey[i], c("W", "F"), "D", sep = "_"),
+                     names(df.mod.list[[sp]]))
+    for (nm in nms) {
+      df.mod.list[[sp]][[nm]]$pool.behav <- pools$pool_behaviour[i]
+      df.mod.list[[sp]][[nm]]["pool.groups"] <-
+        list(if (length(borrow) > 0) borrow else NULL)
+    }
+  }
   df.mod.list
 }
 
