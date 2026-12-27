@@ -187,17 +187,31 @@ plot_annual_effort <- function(transects, sa, sa_label = "study area", buf = 0.5
 #' \code{distance} column and non-NA \code{distbegin}/\code{distend} columns,
 #' which would confuse \code{\link[Distance]{ds}}.  All-NA interval columns
 #' are dropped; otherwise \code{distance} is dropped after confirming it
-#' equals \code{(distbegin + distend) / 2}.
+#' equals \code{(distbegin + distend) / 2} to within \code{tol}.
+#'
+#' The comparison allows a small absolute difference because ECSASconnect
+#' (\code{ECSAS.aerial.R}) stores an aerial observation's distance as its
+#' bin midpoint \emph{rounded to the metre}. That matters only for bins it
+#' left-truncates at the observer's blind width: 35-50 m gives a stored
+#' distance of 43 m against an exact midpoint of 42.5 m. Until 0.64.1 the
+#' test was \code{all.equal()} (relative tolerance about 1.5e-8), and those
+#' rows stopped 01.01 on Placentia Bay (Atlantic-DSM #207).
 #'
 #' @param data Data frame of observation data.
+#' @param tol Largest absolute difference allowed between \code{distance} and
+#'   the bin midpoint, in the units of \code{distance} (km in this pipeline).
+#'   The default, 0.0005 km, is half a metre: the most that rounding a midpoint
+#'   to the metre can move it.
 #' @return \code{data} with the redundant column(s) removed.
 #' @export
-check.distdata.cols <- function(data) {
+check.distdata.cols <- function(data, tol = 0.0005) {
+  checkmate::assert_data_frame(data)
+  checkmate::assert_number(tol, lower = 0)
   if (!is.null(data$distance) && !is.null(data$distbegin) && !is.null(data$distend)) {
     if (all(is.na(data$distbegin)) && all(is.na(data$distend))) {
       message("check.distdata.cols: removing distbegin and distend columns that are all NA from data")
       data <- dplyr::select(data, -distbegin, -distend)
-    } else if (isTRUE(all.equal(data$distance, (data$distbegin + data$distend) / 2))) {
+    } else if (distance.matches.midpoint(data$distance, data$distbegin, data$distend, tol)) {
       message(
         "check.distdata.cols: removing distance column because data has distbegin and distend columns"
       )
@@ -212,6 +226,49 @@ check.distdata.cols <- function(data) {
     }
   }
   data
+}
+
+
+#' Does each distance equal its bin midpoint, to within a tolerance?
+#'
+#' Helper for \code{\link{check.distdata.cols}}. Two conditions must both
+#' hold, as they did under the \code{all.equal()} test this replaces:
+#' \enumerate{
+#'   \item the NA pattern is the same: a row with no bin has no distance and
+#'     vice versa (\code{all.equal()} reported an "is.NA value mismatch");
+#'   \item where both exist, \code{|distance - midpoint| <= tol}.
+#' }
+#'
+#' @param distance,distbegin,distend Numeric vectors of equal length.
+#' @param tol Largest absolute difference allowed, in the units of
+#'   \code{distance}.
+#' @return \code{TRUE} or \code{FALSE}.
+#' @keywords internal
+distance.matches.midpoint <- function(distance, distbegin, distend, tol) {
+  checkmate::assert_numeric(distance)
+  checkmate::assert_numeric(distbegin, len = length(distance))
+  checkmate::assert_numeric(distend, len = length(distance))
+  checkmate::assert_number(tol, lower = 0)
+
+  # Exact midpoint of each row's bin; NA wherever either edge is NA.
+  midpoint <- (distbegin + distend) / 2
+
+  # Condition 1: a distance with no bin, or a bin with no distance, is a
+  # genuine inconsistency, not rounding, so it still fails.
+  if (!identical(is.na(distance), is.na(midpoint))) {
+    return(FALSE)
+  }
+
+  # Condition 2: the largest absolute gap over rows that have both. 1e-9 is
+  # added to tol so a gap of exactly half a metre, which floating point
+  # represents as 0.000500000000000000010 or similar, is not refused on the
+  # last bit. With no complete rows max() would return -Inf with a warning,
+  # so that case is handled first (and passes: there is nothing to compare).
+  gap <- abs(distance - midpoint)
+  if (all(is.na(gap))) {
+    return(TRUE)
+  }
+  max(gap, na.rm = TRUE) <= tol + 1e-9
 }
 
 

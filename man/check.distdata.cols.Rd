@@ -4,10 +4,15 @@
 \alias{check.distdata.cols}
 \title{Validate and reconcile distance and interval distance columns}
 \usage{
-check.distdata.cols(data)
+check.distdata.cols(data, tol = 5e-04)
 }
 \arguments{
 \item{data}{Data frame of observation data.}
+
+\item{tol}{Largest absolute difference allowed between \code{distance} and
+the bin midpoint, in the units of \code{distance} (km in this pipeline).
+The default, 0.0005 km, is half a metre: the most that rounding a midpoint
+to the metre can move it.}
 }
 \value{
 \code{data} with the redundant column(s) removed.
@@ -17,5 +22,14 @@ Ensures an observation data frame does not simultaneously carry a
 \code{distance} column and non-NA \code{distbegin}/\code{distend} columns,
 which would confuse \code{\link[Distance]{ds}}.  All-NA interval columns
 are dropped; otherwise \code{distance} is dropped after confirming it
-equals \code{(distbegin + distend) / 2}.
+equals \code{(distbegin + distend) / 2} to within \code{tol}.
+}
+\details{
+The comparison allows a small absolute difference because ECSASconnect
+(\code{ECSAS.aerial.R}) stores an aerial observation's distance as its
+bin midpoint \emph{rounded to the metre}. That matters only for bins it
+left-truncates at the observer's blind width: 35-50 m gives a stored
+distance of 43 m against an exact midpoint of 42.5 m. Until 0.64.1 the
+test was \code{all.equal()} (relative tolerance about 1.5e-8), and those
+rows stopped 01.01 on Placentia Bay (Atlantic-DSM #207).
 }
