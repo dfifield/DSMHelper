@@ -107,3 +107,60 @@ test_that("do.det.fcn.spec() counts the whole pool and adds the covariate groups
                             do.eda = FALSE, min.n = 20)))
   expect_identical(out3$candidate.covars, list("Season"))
 })
+
+# Shared pooled fits (0.66.0): the W and F specs of a pool.behav survey type
+# are fitted once. On PlacBay Gulls aerial, fitting them separately gave the
+# same model AIC 177.7 in one spec and 184.9 in the other.
+
+test_that("ddf.pool.followers() pairs pooled W/F specs and nothing else", {
+  specs <- list(ECSAS_Ship_W_D   = list(pool.behav = FALSE),
+                ECSAS_Ship_F_D   = list(pool.behav = FALSE),
+                ECSAS_Aerial_W_D = list(pool.behav = TRUE, pool.groups = "COEI"),
+                ECSAS_Aerial_F_D = list(pool.behav = TRUE, pool.groups = "COEI"),
+                ECSAS_Aerial_W_N = list(pool.behav = TRUE))
+  # The first of the pair in list order is home; the _N strip never pairs.
+  expect_identical(ddf.pool.followers(specs), c(ECSAS_Aerial_F_D = "ECSAS_Aerial_W_D"))
+  # Different borrowed groups are different pools, so nothing is shared.
+  specs$ECSAS_Aerial_F_D$pool.groups <- NULL
+  expect_length(ddf.pool.followers(specs), 0)
+  # Borrowing without pool.behav shares nothing either: each behaviour is
+  # fitted to its own sightings plus the borrowed group's.
+  specs2 <- list(ECSAS_Aerial_W_D = list(pool.behav = FALSE, pool.groups = "COEI"),
+                 ECSAS_Aerial_F_D = list(pool.behav = FALSE, pool.groups = "COEI"))
+  expect_length(ddf.pool.followers(specs2), 0)
+})
+
+test_that("check.pooled.choices() refuses different final models for a pair", {
+  a <- list(strip = FALSE, final.key = "hr", final.formula = ~behaviour, final.adj = NULL)
+  specs <- list(ECSAS_Aerial_W_D = a, ECSAS_Aerial_F_D = a)
+  fol <- c(ECSAS_Aerial_F_D = "ECSAS_Aerial_W_D")
+  expect_true(check.pooled.choices(specs, fol, "Gulls"))
+  specs$ECSAS_Aerial_F_D$final.formula <- ~1
+  expect_error(check.pooled.choices(specs, fol, "Gulls"), "must choose the same model")
+  specs$ECSAS_Aerial_F_D <- list(strip = TRUE)
+  expect_error(check.pooled.choices(specs, fol, "Gulls"), "'strip'")
+})
+
+test_that("copy.pooled.candidates() replaces the follower's folder with the home's", {
+  d <- withr::local_tempdir()
+  from <- file.path(d, "home"); to <- file.path(d, "follower")
+  dir.create(from); dir.create(to)
+  writeLines("a", file.path(from, "AIC_177.671_hr.behaviour.txt"))
+  writeLines("b", file.path(from, "failed_model_hr.size.txt"))
+  # A stale, separately fitted result in the follower's folder must go.
+  writeLines("old", file.path(to, "AIC_184.864_hr.behaviour.txt"))
+  suppressMessages(n <- copy.pooled.candidates(from, to, home = "ECSAS_Aerial_W_D"))
+  expect_identical(n, 2L)
+  expect_setequal(list.files(to), c("AIC_177.671_hr.behaviour.txt",
+                                    "failed_model_hr.size.txt", "pooled_with.txt"))
+  expect_match(readLines(file.path(to, "pooled_with.txt"))[1], "ECSAS_Aerial_W_D")
+  expect_error(copy.pooled.candidates(file.path(d, "nope"), to, "x"), "doesn't exist")
+})
+
+test_that("ddf.spec.folder() builds the usual candidate folder name", {
+  old <- if (exists("ResultsDir", envir = globalenv())) get("ResultsDir", envir = globalenv()) else NULL
+  assign("ResultsDir", "R", envir = globalenv())
+  withr::defer(if (is.null(old)) rm("ResultsDir", envir = globalenv()) else assign("ResultsDir", old, envir = globalenv()))
+  expect_identical(ddf.spec.folder("Gulls", "ECSAS_Aerial_W_D"),
+                   file.path("R", "Gulls", "DF Summaries_ECSAS_Aerial_W_D"))
+})

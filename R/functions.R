@@ -2012,9 +2012,41 @@ do.det.fcn.specs <-
            do.eda = TRUE,
            ...) {
 
-    ret <- df.specs %>%
-      purrr::imap(
-        do.det.fcn.spec,
+    # Pooled specs share one fit (0.66.0, Atlantic-DSM #207). When a survey
+    # type pools water and flying sightings (pool.behav), its W and F specs are
+    # fitted to the very same sightings. Fitting them separately gave different
+    # answers: on PlacBay Gulls aerial (2026-12-27, 56 sightings) the same
+    # hazard-rate ~ behaviour model reached AIC 177.7 in one spec and 184.9 in
+    # the other, and two candidates failed in one spec but not the other,
+    # because the hazard-rate optimiser can stop at a worse optimum depending on
+    # where it starts. So the first spec of each pooled pair (its "home", in
+    # list order) is fitted as usual, and the other (a "follower") reuses it:
+    #   - candidates (01.01): the follower's folder becomes a copy of the
+    #     home's, so the review page shows identical tables for both;
+    #   - final (01.03): the follower takes the home's fitted model, and keeps
+    #     only its own behaviour's sightings, exactly as an unshared pooled
+    #     spec does at the end of do.det.fcn.spec().
+    # followers: named character vector, follower spec name -> home spec name.
+    followers <- ddf.pool.followers(df.specs)
+    if (do.final.only) check.pooled.choices(df.specs, followers, species)
+
+    # A plain loop rather than imap(): a follower needs its home's result,
+    # and the home always comes first because it is the first of the pair in
+    # list order.
+    ret <- df.specs
+    for (nm in names(df.specs)) {
+      home <- unname(followers[nm])   # NA when nm is not a follower
+      if (!is.na(home) && !do.final.only) {
+        copy.pooled.candidates(from = ddf.spec.folder(species, home),
+                               to = ddf.spec.folder(species, nm),
+                               home = home)
+        next
+      }
+      # Final fitting: a follower reuses its home's fitted model. If the home
+      # has none (it should always have one after its own call), fit as usual.
+      shared <- if (!is.na(home) && do.final.only) ret[[home]]$fitted.model else NULL
+      ret[[nm]] <- do.det.fcn.spec(
+        df.specs[[nm]], nm,
         species = species,
         distdata = distdata,
         do.final.only = do.final.only,
@@ -2022,8 +2054,10 @@ do.det.fcn.specs <-
         parallel = parallel,
         nCores = nCores,
         do.eda = do.eda,
+        shared.model = shared,
         ...
       )
+    }
 
     # resave ddf spec for this species which may now have final fitted model
     #  and fitted distdata objects
@@ -2031,6 +2065,133 @@ do.det.fcn.specs <-
 
     ret
   }
+
+#' Folder holding one ddf spec's candidate fits
+#'
+#' \code{Results/[SubProject]/[species]/DF Summaries_[dataset]_[platform]_[behaviour]_[D|N]},
+#' the folder \code{\link{do.det.fcn.spec}} fits candidates into and the
+#' review page reads.
+#'
+#' @param species Species group code.
+#' @param df.spec.nm Spec name, e.g. \code{"ECSAS_Aerial_W_D"}.
+#' @return The folder path (not created).
+#' @export
+ddf.spec.folder <- function(species, df.spec.nm) {
+  checkmate::assert_string(species)
+  checkmate::assert_string(df.spec.nm)
+  # Same pieces, same order, as the folder name has always had.
+  file.path(ResultsDir, species,
+            paste("DF Summaries", get.dataset(df.spec.nm), get.platform.class(df.spec.nm),
+                  get.behav(df.spec.nm), get.dist_type(df.spec.nm), sep = "_"))
+}
+
+#' Pair up ddf specs that pool water and flying sightings
+#'
+#' Two distance specs of the same dataset and survey platform that both have
+#' \code{pool.behav = TRUE} and the same \code{pool.groups} are fitted to the
+#' same sightings, so \code{\link{do.det.fcn.specs}} fits the first (the
+#' "home", in list order) and has the second (the "follower") reuse it.
+#'
+#' @param df.specs Named list of one species' ddf specs.
+#' @return Named character vector: follower spec name -> home spec name.
+#'   Empty when nothing is pooled by behaviour.
+#' @export
+ddf.pool.followers <- function(df.specs) {
+  checkmate::assert_list(df.specs, names = "unique")
+  out <- character(0)
+  # The pool a spec belongs to: dataset, platform and borrowed groups (sorted,
+  # so the order they were written in doesn't matter). Only distance specs
+  # with pool.behav qualify: an _N spec is a strip and fits nothing.
+  key.of <- function(nm) {
+    sp <- df.specs[[nm]]
+    if (!isTRUE(sp$pool.behav) || get.dist_type(nm) != "D") return(NA_character_)
+    paste(get.dataset(nm), get.platform.class(nm),
+          paste(sort(as.character(stats::na.omit(sp$pool.groups))), collapse = "+"),
+          sep = "|")
+  }
+  keys <- vapply(names(df.specs), key.of, character(1))
+  # For each pool, the first spec in list order is home; the rest follow it.
+  for (k in unique(stats::na.omit(keys))) {
+    members <- names(keys)[!is.na(keys) & keys == k]
+    if (length(members) > 1)
+      out[members[-1]] <- members[1]
+  }
+  out
+}
+
+#' Check that pooled ddf specs chose the same final model
+#'
+#' Specs that share a pooled fit (\code{\link{ddf.pool.followers}}) must
+#' have the same final choice in 01.02: one fit can't be two models. Stops,
+#' naming the specs and their choices, when they differ.
+#'
+#' @param df.specs Named list of one species' ddf specs, with final choices.
+#' @param followers Output of \code{\link{ddf.pool.followers}}.
+#' @param species Species group code, for the message.
+#' @return \code{invisible(TRUE)}.
+#' @export
+check.pooled.choices <- function(df.specs, followers, species) {
+  checkmate::assert_list(df.specs, names = "unique")
+  checkmate::assert_character(followers, names = "unique")
+  # A spec's choice as one string: strip, or key + formula + adjustment.
+  choice.of <- function(sp) {
+    if (isTRUE(sp$strip)) return("strip")
+    paste(sp$final.key, paste(deparse(sp$final.formula), collapse = " "),
+          if (is.null(sp$final.adj)) "" else paste(sp$final.adj, collapse = ","))
+  }
+  for (f in names(followers)) {
+    h <- followers[[f]]
+    a <- choice.of(df.specs[[h]]); b <- choice.of(df.specs[[f]])
+    if (!identical(a, b))
+      stop(sprintf(paste0("check.pooled.choices: %s %s and %s pool water and flying ",
+                          "sightings, so they share one fit and must choose the same ",
+                          "model in 01.02. They chose '%s' and '%s'."),
+                   species, h, f, a, b), call. = FALSE)
+  }
+  invisible(TRUE)
+}
+
+#' Make a pooled follower's candidate folder a copy of its home's
+#'
+#' Removes every file in \code{to} and copies in every file from \code{from},
+#' then writes \code{pooled_with.txt} recording where they came from. The
+#' review page and 01.02 read each spec's folder, so both specs of a pooled
+#' pair then show the same candidates, AICs and failures.
+#'
+#' @param from Home spec's candidate folder.
+#' @param to Follower spec's candidate folder (created if missing).
+#' @param home Home spec name, for the record file.
+#' @return \code{invisible(number of files copied)}.
+#' @export
+copy.pooled.candidates <- function(from, to, home) {
+  checkmate::assert_string(from)
+  checkmate::assert_string(to)
+  checkmate::assert_string(home)
+  if (!dir.exists(from))
+    stop("copy.pooled.candidates: the home spec's folder doesn't exist: ", from,
+         call. = FALSE)
+  dir.create(to, recursive = TRUE, showWarnings = FALSE)
+  # Clear the follower's own earlier fits, which were fitted separately and
+  # may disagree with the home's. Files only: the folder has no subfolders.
+  old <- list.files(to, full.names = TRUE, all.files = FALSE, no.. = TRUE)
+  old <- old[!dir.exists(old)]
+  if (length(old) > 0) file.remove(old)
+  # Copy the home's files, keeping their dates so the review page's caches
+  # see the same ages for both folders.
+  src <- list.files(from, full.names = TRUE, no.. = TRUE)
+  src <- src[!dir.exists(src) & basename(src) != "pooled_with.txt"]
+  ok <- file.copy(src, to, overwrite = TRUE, copy.date = TRUE)
+  if (!all(ok))
+    stop("copy.pooled.candidates: could not copy ", sum(!ok), " file(s) to ", to,
+         call. = FALSE)
+  writeLines(c(paste("pooled with:", home),
+               paste("source folder:", from),
+               paste("copied:", format(Sys.time(), "%Y-%m-%d %H:%M"))),
+             file.path(to, "pooled_with.txt"))
+  message(sprintf("copy.pooled.candidates: %d file(s) copied from %s (shared pooled fit).",
+                  length(src), home))
+  invisible(length(src))
+}
 
 #' Save DDF specs for a single species to an RData file
 #'
@@ -2074,6 +2235,10 @@ save.ddf.specs <- function(df.mod.specs, species) {
 #'   ddftype gets a strip ddf. \code{NULL} (the default) fits every ddftype,
 #'   as before. The count is taken before truncation, so a ddftype just over
 #'   the limit can still have fewer detections inside the truncation distance.
+#' @param shared.model Final fitting only: a fitted ddf to reuse instead of
+#'   fitting one, given by \code{\link{do.det.fcn.specs}} to the second spec
+#'   of a pooled water/flying pair so both use one fit. \code{NULL} (the
+#'   default) fits as usual.
 #' @param ... Additional arguments passed to \code{\link{do.det.fcn}}.
 #' @return Updated \code{df.spec} with \code{fitted.model},
 #'   \code{fitted.distdata}, and \code{ddftype} added when
@@ -2089,6 +2254,7 @@ do.det.fcn.spec <- function(df.spec,
                             nCores,
                             do.eda,
                             min.n = NULL,
+                            shared.model = NULL,
                             ...) {
   checkmate::assert_count(min.n, null.ok = TRUE)
 
@@ -2141,10 +2307,7 @@ do.det.fcn.spec <- function(df.spec,
                               ")")
 
   # Folder to save ddf fitting results when doing all candidate ddfs.
-  folder <-
-    file.path(ResultsDir,
-              species,
-              paste("DF Summaries", dataset, platform_class, behav, dist_type, sep = "_"))
+  folder <- ddf.spec.folder(species, df.spec.nm)
 
   # Filter distdata based on whether this is a ddf for obs with no perp
   # distances, or a normal one. Record this fact in distdata for use by
@@ -2289,6 +2452,17 @@ do.det.fcn.spec <- function(df.spec,
   # since most of it doesn't need to be run in do.final == TRUE.
   if(do.final.only == TRUE || dist_type == "D"){
     # fit det fcn(s)
+    if (do.final.only && !is.null(shared.model)) {
+      # The second spec of a pooled pair (see do.det.fcn.specs()): reuse the
+      # first spec's model rather than fitting the same sightings again, which
+      # can land on a different optimum. check.det.fcn() is what do.det.fcn()
+      # itself runs on a final model: it returns the model's own data with
+      # detProb and adjSize added, and prints the same checks.
+      message(sprintf("do.det.fcn.spec: %s %s reuses the pooled fit of its partner spec.",
+                      species, df.spec.nm))
+      res <- list(df_final = shared.model,
+                  distdata = check.det.fcn(shared.model, species, df.spec.nm))
+    } else
     res <- do.det.fcn(distdata = distdata,
                       dsetname = dataset,
                       species = species,
