@@ -15,6 +15,7 @@ do.det.fcn.spec(
   nCores,
   do.eda,
   min.n = NULL,
+  shared.model = NULL,
   ...
 )
 }
@@ -46,6 +47,11 @@ file (\code{\link{ddf.too.few}}) records the count instead, and the
 ddftype gets a strip ddf. \code{NULL} (the default) fits every ddftype,
 as before. The count is taken before truncation, so a ddftype just over
 the limit can still have fewer detections inside the truncation distance.}
+
+\item{shared.model}{Final fitting only: a fitted ddf to reuse instead of
+fitting one, given by \code{\link{do.det.fcn.specs}} to the second spec
+of a pooled water/flying pair so both use one fit. \code{NULL} (the
+default) fits as usual.}
 
 \item{...}{Additional arguments passed to \code{\link{do.det.fcn}}.}
 }
