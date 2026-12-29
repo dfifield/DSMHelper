@@ -33,7 +33,9 @@ mrds can give each observation its own integration range
 \code{ds()} cannot pass one. So the candidate is first fitted with
 \code{ds()} as before, and then refitted here with \code{mrds::ddf()}: each
 sighting's range runs from its observer's blind (\code{left_trunc}, km) to
-the truncation distance. Each sighting's likelihood term is then the
+its own survey's far edge (\code{right_trunc}, km) or the truncation
+distance, whichever is nearer (per-survey far edges since DSMHelper 0.69.0,
+Atlantic-DSM #239). Each sighting's likelihood term is then the
 integral of g over its bin divided by the integral over its own range.
 
 \strong{The scale of the fitted p.} With per-observation ranges, mrds's

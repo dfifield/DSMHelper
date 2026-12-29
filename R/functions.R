@@ -940,10 +940,14 @@ load.study.areas <- function(path, envir = parent.frame()) {
 #'   watch by its start position, as before.
 #' @param aerial.right.trunc Right truncation of ECSAS aerial detection
 #'   functions, km (the caller's \code{ecsas.air.right.trunc}), or
-#'   \code{NULL}. When given, an aerial watch's \code{TotalWidthKm} uses each
-#'   side's far edge or this distance, whichever is nearer, to match
-#'   \code{do.det.fcn()} dropping sightings beyond it (Atlantic-DSM #240).
-#'   \code{NULL} (the default) keeps the far edge, as before 0.68.0.
+#'   \code{NULL}. When given, every ECSAS aerial watch's \code{TotalWidthKm}
+#'   is \code{TransectSides} times this width, whatever its own far edge: a
+#'   survey counted only to a nearer far edge has that handled in each
+#'   sighting's p instead (its range ends at the far edge,
+#'   \code{right_trunc}; \code{\link{refit.per.observer}}), as the blind is
+#'   (Atlantic-DSM #239/#240, DSMHelper 0.69.0; 0.68.0 used the nearer of the
+#'   far edge and this width). \code{NULL} (the default) keeps each watch's
+#'   far edge, as before 0.68.0.
 #' @return Named list with elements \code{distdata}, \code{watches}, and
 #'   optionally \code{transects}.
 #' @export
@@ -1011,12 +1015,23 @@ create.survey.data <- function(raw.dat = NULL,
   if (all(c("LeftTruncPort", "LeftTruncStarboard") %in% names(raw.dat))) {
     aer <- raw.dat$SurveyType %in% "Aerial" & !is.na(raw.dat$TransectSides) &
       !is.na(raw.dat$TransFarEdge)
-    # Right truncation (aerial.right.trunc, km): the detection function sees
-    # nothing beyond it (do.det.fcn() drops those sightings), so each side's
-    # width is the far edge or the truncation, whichever is nearer. NULL keeps
-    # the far edge, as before 0.68.0.
+    # Right truncation (aerial.right.trunc = W, km), DSMHelper 0.69.0
+    # (Atlantic-DSM #239/#240). Surveys differ in how far out observers
+    # counted: PlacBay's 2019 and 2020 surveys to 300 m, 2023 to 500 m. Each
+    # sighting's detection-function range now ends at its own survey's far
+    # edge, min(TransFarEdge, W) (refit.per.observer(), via right_trunc), and
+    # mrds gives p_i = (integral of g over [blind, far]) / W: a share of the
+    # full W strip, exactly as the blind is handled. So the effort is the full
+    # W strip per side on EVERY watch, also one counted only to 300 m: the
+    # unwatched 300-500 m is in p, as the blind is. Using min(far, W) here as
+    # 0.68.0 did would count that unwatched band twice. (A watch counted
+    # beyond W is still W wide: sightings beyond W are dropped in do.det.fcn().)
+    # Simulated on PlacBay's design (R/Check_aerial_far_edge.R, 2026-12-29):
+    # within 0-5% of the true density for large samples, the most stable of
+    # the four options tried. NULL keeps each watch's own far edge, as before
+    # 0.68.0.
     far.km <- raw.dat$TransFarEdge[aer] / 1000
-    if (!is.null(aerial.right.trunc)) far.km <- pmin(far.km, aerial.right.trunc)
+    if (!is.null(aerial.right.trunc)) far.km <- rep(aerial.right.trunc, length(far.km))
     raw.dat$TotalWidthKm[aer] <- raw.dat$TransectSides[aer] * far.km
   }
 
@@ -1333,7 +1348,15 @@ create.survey.data <- function(raw.dat = NULL,
       # blind strip under the aircraft. NA for ship rows and for data without
       # blind widths; the detection function then starts at its left
       # truncation as before. Used by refit.per.observer().
-      left_trunc = if ("BlindWidth" %in% names(.)) BlindWidth / 1000 else NA_real_
+      left_trunc = if ("BlindWidth" %in% names(.)) BlindWidth / 1000 else NA_real_,
+      # Where this sighting's survey stopped counting (km): the far edge of its
+      # watch, ECSAS aerial only (identified, like left_trunc, by the blind
+      # widths ECSASconnect gives aerial data). 0.3 on a "Normal ECSAS" survey
+      # (scheme 1), 0.5 on an "Atlantic Aerial" one (scheme 6). NA for ship
+      # rows. Used by refit.per.observer() as the end of the sighting's range
+      # (Atlantic-DSM #239, DSMHelper 0.69.0).
+      right_trunc = if ("BlindWidth" %in% names(.))
+        ifelse(SurveyType %in% "Aerial", TransFarEdge / 1000, NA_real_) else NA_real_
     ) %>%
     dplyr::select(-dplyr::any_of(c("DistBegin", "DistEnd", "BlindWidth"))) %>%
     droplevels
@@ -2629,7 +2652,9 @@ set.worker.libpaths <- function(cl) {
 #' \code{ds()} cannot pass one. So the candidate is first fitted with
 #' \code{ds()} as before, and then refitted here with \code{mrds::ddf()}: each
 #' sighting's range runs from its observer's blind (\code{left_trunc}, km) to
-#' the truncation distance. Each sighting's likelihood term is then the
+#' its own survey's far edge (\code{right_trunc}, km) or the truncation
+#' distance, whichever is nearer (per-survey far edges since DSMHelper 0.69.0,
+#' Atlantic-DSM #239). Each sighting's likelihood term is then the
 #' integral of g over its bin divided by the integral over its own range.
 #'
 #' \strong{The scale of the fitted p.} With per-observation ranges, mrds's
@@ -2684,13 +2709,27 @@ refit.per.observer <- function(model) {
   #   a bin starting at 35 m, and a range starting inside the bin would make
   #   the bin's probability exceed the range's.
   lo <- pmin(dplyr::coalesce(dat$left_trunc, md0$left), dat$distbegin)
+  # Each sighting's range ends at its own survey's far edge (right_trunc, km;
+  # DSMHelper 0.69.0, Atlantic-DSM #239), or at w where that is nearer or the
+  # far edge is unknown. mrds then gives p_i = (integral of g over [lo_i,
+  # hi_i]) / w, which create.survey.data() pairs with an effort of the full w
+  # strip on every watch. A sighting recorded beyond its own far edge would
+  # be a data error (its bin probability would exceed its range's), so it
+  # stops here rather than being fitted wrongly.
+  hi <- if ("right_trunc" %in% names(dat))
+    pmin(dplyr::coalesce(dat$right_trunc, w), w) else rep(w, nrow(dat))
+  if (any(dat$distend > hi + 1e-9))
+    stop(sprintf(paste0("refit.per.observer: %d sighting(s) have a bin ending beyond their ",
+                        "survey's far edge (e.g. bin to %g km, far edge %g km)."),
+                 sum(dat$distend > hi + 1e-9), dat$distend[dat$distend > hi + 1e-9][1],
+                 hi[dat$distend > hi + 1e-9][1]))
 
   # Fresh meta.data: editing the ds() fit's copy fails (its int.range is a
   # length-2 vector that mrds then mixes with the matrix). Breaks are every
   # bin edge in the data, which mrds needs for its goodness-of-fit and plots.
   meta <- list(binned = TRUE, point = FALSE, width = w, left = 0,
                breaks = sort(unique(c(0, dat$distbegin, dat$distend, w))),
-               int.range = cbind(lo, w),
+               int.range = cbind(lo, hi),
                mono = FALSE, mono.strict = FALSE)
 
   # The ds() fit stores its model as a deparsed character vector
@@ -2797,9 +2836,16 @@ create.strip.ddf <- function(distdata, dataset, platform_class) {
       )
       if (has.blind) {
         b <- pmin(dplyr::coalesce(distdata$left_trunc, 0), distdata$distbegin)
+        # The strip the observer watched ends at the survey's far edge (0.3 km
+        # on PlacBay's 2019/2020 surveys) or the truncation, whichever is
+        # nearer (DSMHelper 0.69.0, #239); the effort is the full truncation
+        # width on every watch (create.survey.data()).
+        f <- if ("right_trunc" %in% names(distdata))
+          pmin(dplyr::coalesce(distdata$right_trunc, ecsas.air.right.trunc),
+               ecsas.air.right.trunc) else ecsas.air.right.trunc
         # dummy_ddf() names $fitted by object; dsm::make.data() looks p up by
         # those names, so keep them.
-        df_final$fitted[] <- (ecsas.air.right.trunc - b) / ecsas.air.right.trunc
+        df_final$fitted[] <- (f - b) / ecsas.air.right.trunc
       }
     } else if (platform_class == "Ship") {
       if (!is.numeric(distdata$object)) {
@@ -14149,8 +14195,21 @@ TOO_FEW_DDF_FILE <- "too_few_detections.txt"
   fp <- tryCatch(stats::fitted(d), error = function(e) NULL)
   if (!is.null(fp)) {
     dat <- d$data[match(names(fp), as.character(d$data$object)), ]
-    row$n_p_low <- sum(fp < p.low)
-    row$min_p <- min(fp)
+    # The low-p test is on each sighting's p over the strip its own survey
+    # watched (Dave's rule: any p below p.low rules a candidate out). With
+    # per-survey far edges (DSMHelper 0.69.0, Atlantic-DSM #239) mrds's p is a
+    # share of the full width W, so a sighting from a survey counted only to
+    # 300 m has p at most 0.3 / 0.5 by construction. Rescaling by W / far edge
+    # (the second column of int.range) puts every survey on its own strip.
+    # Fits with one range for everyone are unchanged.
+    fp.own <- fp
+    ir <- d$meta.data$int.range
+    if (is.matrix(ir) && nrow(ir) == nrow(d$data)) {
+      hi <- ir[match(names(fp), as.character(d$data$object)), 2]
+      fp.own <- fp * d$meta.data$width / hi
+    }
+    row$n_p_low <- sum(fp.own < p.low)
+    row$min_p <- min(fp.own)
     if ("size" %in% names(dat)) row$max_adj_size <- max(dat$size / fp)
     if ("Season" %in% names(dat)) {
       s <- split(fp, as.character(dat$Season))
@@ -14606,6 +14665,10 @@ ddf.season.fit <- function(ddf, curve.n = 30, curve.max.obs = 1500) {
   ir <- ddf$meta.data$int.range
   per.obs <- is.matrix(ir) && nrow(ir) == n.all
   lo <- if (per.obs) ir[, 1] else rep(left, n.all)
+  # ... and each ends at its own survey's far edge, hi_i (second column;
+  # DSMHelper 0.69.0, #239): a 300 m survey's observations contribute nothing
+  # to the 300-500 m bin, which only a 500 m survey could fill.
+  hi <- if (per.obs) ir[, 2] else rep(W, n.all)
   if (per.obs) {
     br <- sort(unique(c(0, dat$distend)))
     nb <- length(br) - 1
@@ -14615,9 +14678,9 @@ ddf.season.fit <- function(ddf, curve.n = 30, curve.max.obs = 1500) {
   # bins tile [left, W] (or [lo_i, W] per observation), so the row sums are the
   # integral over the observation's whole range.
   I <- vapply(seq_len(nb), function(j) {
-    a <- pmax(br[j], lo)
-    v <- int.g(dat, a, pmax(br[j + 1], a))
-    v[br[j + 1] <= lo] <- 0
+    a <- pmin(pmax(br[j], lo), hi)
+    v <- int.g(dat, a, pmax(pmin(br[j + 1], hi), a))
+    v[br[j + 1] <= lo | br[j] >= hi - 1e-9] <- 0
     v
   }, numeric(n.all))
   if (n.all == 1) I <- matrix(I, nrow = 1)
