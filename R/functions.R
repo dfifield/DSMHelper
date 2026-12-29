@@ -2530,6 +2530,39 @@ do.det.fcn.spec <- function(df.spec,
   df.spec
 }
 
+#' Give a cluster's workers this session's library paths
+#'
+#' Run right after \code{parallel::makeCluster()} and before anything from
+#' DSMHelper is sent. A worker starts on its own default library paths, which
+#' on DOBBY put the user library (holding DSMHelper 0.40.1) first. Two
+#' obvious ways of setting them fail silently:
+#' \itemize{
+#'   \item a wrapper \code{function(p) .libPaths(p)} written inside a
+#'     DSMHelper function carries that function's frame, whose parent is the
+#'     DSMHelper namespace, so unserialising it loads DSMHelper on the worker
+#'     BEFORE the paths change: from the old library. The worker then runs
+#'     this version's worker code against the old namespace ("could not find
+#'     function refit.per.observer", PlacBay review page, 2026-12-29);
+#'   \item sending \code{base::.libPaths} itself ships a copy of the
+#'     environment that holds its paths, so the call changes the copy and the
+#'     worker's real paths stay as they were.
+#' }
+#' So the setter is given the global environment as its own: that is
+#' serialised as a reference, loads nothing, and calls the worker's real
+#' \code{.libPaths()}.
+#' @param cl A cluster from \code{parallel::makeCluster()}.
+#' @return \code{cl}, invisibly.
+#' @keywords internal
+set.worker.libpaths <- function(cl) {
+  # the setter: its environment is replaced below, so it refers to no
+  # DSMHelper frame at all
+  setter <- function(p) invisible(.libPaths(p))
+  environment(setter) <- globalenv()
+  # the paths go as an argument: a plain character vector
+  parallel::clusterCall(cl, setter, .libPaths())
+  invisible(cl)
+}
+
 #' Refit a detection function with each sighting's own left truncation
 #'
 #' Aerial observers cannot see a strip under the aircraft, and its width (the
@@ -7884,6 +7917,7 @@ do.ds <-
         if (parallel) {
           cat(paste0("Using parallel processing with ", nCores, " cores.\n"), file = logfileConn)
           cl <- parallel::makeCluster(min(nCores, nrow(modDat)), type = "SOCK")
+          set.worker.libpaths(cl)   # before anything from DSMHelper reaches the workers
           doSNOW::registerDoSNOW(cl)
 
           models <- plyr::dlply(
@@ -14354,7 +14388,7 @@ size.sensitivity <- function(cands, cache.file, trim = 0.01,
     cl <- parallel::makeCluster(min(workers, nrow(jobs)))
     on.exit(parallel::stopCluster(cl), add = TRUE)
     # workers need this session's library paths (renv), or Distance is missing
-    parallel::clusterCall(cl, function(p) invisible(.libPaths(p)), .libPaths())
+    set.worker.libpaths(cl)   # before anything from DSMHelper reaches the workers
     res <- parallel::parLapplyLB(cl, split(jobs, seq_len(nrow(jobs))), .size.refit.one, trim = trim)
     names(res) <- jobs$cache_key
     cache <- c(cache[names(cache) %in% todo$cache_key], res)
@@ -14703,7 +14737,7 @@ ddf.review.figures <- function(cands, out.dir, cache.file,
       on.exit(parallel::stopCluster(cl), add = TRUE)
       # workers need this session's library paths (renv), or Distance/mrds and
       # DSMHelper are missing (the knitr-worker problem of Atlantic-DSM #159)
-      parallel::clusterCall(cl, function(p) invisible(.libPaths(p)), .libPaths())
+      set.worker.libpaths(cl)   # before anything from DSMHelper reaches the workers
       parallel::parLapplyLB(cl, job.list, .review.figures.one)
     }
     names(res) <- jobs$cache_key
@@ -14850,7 +14884,7 @@ ddf.obs.p <- function(cands, cache.file, workers = max(1, parallel::detectCores(
       on.exit(parallel::stopCluster(cl), add = TRUE)
       # workers need this session's library paths (renv), or Distance/mrds are
       # missing (the knitr-worker problem of Atlantic-DSM #159)
-      parallel::clusterCall(cl, function(p) invisible(.libPaths(p)), .libPaths())
+      set.worker.libpaths(cl)   # before anything from DSMHelper reaches the workers
       parallel::parLapplyLB(cl, files, .obs.p.one)
     }
     names(res) <- need
