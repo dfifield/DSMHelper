@@ -59,10 +59,14 @@ watch by its start position, as before.}
 
 \item{aerial.right.trunc}{Right truncation of ECSAS aerial detection
 functions, km (the caller's \code{ecsas.air.right.trunc}), or
-\code{NULL}. When given, an aerial watch's \code{TotalWidthKm} uses each
-side's far edge or this distance, whichever is nearer, to match
-\code{do.det.fcn()} dropping sightings beyond it (Atlantic-DSM #240).
-\code{NULL} (the default) keeps the far edge, as before 0.68.0.}
+\code{NULL}. When given, every ECSAS aerial watch's \code{TotalWidthKm}
+is \code{TransectSides} times this width, whatever its own far edge: a
+survey counted only to a nearer far edge has that handled in each
+sighting's p instead (its range ends at the far edge,
+\code{right_trunc}; \code{\link{refit.per.observer}}), as the blind is
+(Atlantic-DSM #239/#240, DSMHelper 0.69.0; 0.68.0 used the nearer of the
+far edge and this width). \code{NULL} (the default) keeps each watch's
+far edge, as before 0.68.0.}
 }
 \value{
 Named list with elements \code{distdata}, \code{watches}, and
