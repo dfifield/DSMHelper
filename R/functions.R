@@ -938,6 +938,12 @@ load.study.areas <- function(path, envir = parent.frame()) {
 #'   start over land and end over water. A watch of such a type with no end
 #'   position is clipped by its start. Default \code{character(0)}: every
 #'   watch by its start position, as before.
+#' @param aerial.right.trunc Right truncation of ECSAS aerial detection
+#'   functions, km (the caller's \code{ecsas.air.right.trunc}), or
+#'   \code{NULL}. When given, an aerial watch's \code{TotalWidthKm} uses each
+#'   side's far edge or this distance, whichever is nearer, to match
+#'   \code{do.det.fcn()} dropping sightings beyond it (Atlantic-DSM #240).
+#'   \code{NULL} (the default) keeps the far edge, as before 0.68.0.
 #' @return Named list with elements \code{distdata}, \code{watches}, and
 #'   optionally \code{transects}.
 #' @export
@@ -950,7 +956,10 @@ create.survey.data <- function(raw.dat = NULL,
                                create_transects = FALSE,
                                intransect.only = TRUE,
                                clip.area = NULL,
-                               line.clip.types = character(0)) {
+                               line.clip.types = character(0),
+                               aerial.right.trunc = NULL) {
+
+  if (!is.null(aerial.right.trunc)) checkmate::assert_number(aerial.right.trunc, lower = 0)
 
   # Fall back to the caller's training study area. Resolved before validation
   # so the assertion reports on what is actually used, whichever it came from.
@@ -1002,7 +1011,13 @@ create.survey.data <- function(raw.dat = NULL,
   if (all(c("LeftTruncPort", "LeftTruncStarboard") %in% names(raw.dat))) {
     aer <- raw.dat$SurveyType %in% "Aerial" & !is.na(raw.dat$TransectSides) &
       !is.na(raw.dat$TransFarEdge)
-    raw.dat$TotalWidthKm[aer] <- raw.dat$TransectSides[aer] * raw.dat$TransFarEdge[aer] / 1000
+    # Right truncation (aerial.right.trunc, km): the detection function sees
+    # nothing beyond it (do.det.fcn() drops those sightings), so each side's
+    # width is the far edge or the truncation, whichever is nearer. NULL keeps
+    # the far edge, as before 0.68.0.
+    far.km <- raw.dat$TransFarEdge[aer] / 1000
+    if (!is.null(aerial.right.trunc)) far.km <- pmin(far.km, aerial.right.trunc)
+    raw.dat$TotalWidthKm[aer] <- raw.dat$TransectSides[aer] * far.km
   }
 
 
@@ -2530,6 +2545,42 @@ do.det.fcn.spec <- function(df.spec,
   df.spec
 }
 
+#' Drop binned aerial sightings beyond the right truncation
+#'
+#' Every ECSAS aerial sighting is a bin (\code{distbegin}-\code{distend}),
+#' so a bin starting at or beyond the truncation lies wholly outside the
+#' truncated strip and is removed. \code{Distance::ds()} does not drop such
+#' rows itself: one 300-500 m sighting among PlacBay's aerial Murres with a
+#' 0.3 km truncation made it fail with "All models failed to fit". A bin
+#' straddling the truncation cannot be cut, so it stops instead. Called by
+#' \code{\link{do.det.fcn}} for ECSAS aerial specs (Atlantic-DSM #240).
+#' @param distdata Data frame of sightings with \code{distbegin} and
+#'   \code{distend} in km; rows with \code{NA} \code{distbegin} are kept.
+#' @param trunc Right truncation, km.
+#' @param label Name used in messages (the ddf spec).
+#' @return \code{distdata} without the rows beyond \code{trunc}.
+#' @keywords internal
+drop.beyond.aerial.trunc <- function(distdata, trunc, label = "") {
+  checkmate::assert_data_frame(distdata)
+  checkmate::assert_number(trunc, lower = 0)
+  # nothing to do without rows or without bin edges (ship-style data)
+  if (nrow(distdata) == 0 || !all(c("distbegin", "distend") %in% names(distdata)))
+    return(distdata)
+  # tolerance: edges are km values like 0.3 that are not exact in binary
+  tol <- 1e-9
+  straddle <- !is.na(distdata$distbegin) & distdata$distbegin < trunc - tol &
+    distdata$distend > trunc + tol
+  if (any(straddle))
+    stop(sprintf("drop.beyond.aerial.trunc: %d aerial sighting(s) in %s have a bin straddling the right truncation %g km (e.g. %g-%g km); choose a truncation on a bin edge.",
+                 sum(straddle), label, trunc, distdata$distbegin[straddle][1],
+                 distdata$distend[straddle][1]))
+  beyond <- !is.na(distdata$distbegin) & distdata$distbegin >= trunc - tol
+  if (any(beyond))
+    message(sprintf("%s: dropping %d aerial sighting(s) at or beyond the right truncation (%g km).",
+                    label, sum(beyond), trunc))
+  distdata[!beyond, , drop = FALSE]
+}
+
 #' Give a cluster's workers this session's library paths
 #'
 #' Run right after \code{parallel::makeCluster()} and before anything from
@@ -2840,6 +2891,17 @@ do.det.fcn <- function(distdata,
   # Set truncation distance if necessary for surveys without known set cutpoints
   if (dataset == "ECSAS") {
     if (platform_class == "Aerial") {
+      # Right truncation of aerial data (Atlantic-DSM #240). Every aerial
+      # sighting is a bin, so a bin at or beyond ecsas.air.right.trunc is
+      # outside the truncated strip as a whole. ds() does not drop such rows
+      # itself: with one 300-500 m sighting among PlacBay's aerial Murres and
+      # a 0.3 km truncation it fails with "All models failed to fit". So they
+      # are removed here, before every path below (candidates, final fit and
+      # the strip ddf), and the DSM never sees them either, because it takes
+      # its observations from the fitted ddf's own data. Effort is narrowed to
+      # the same width in create.survey.data(aerial.right.trunc = ). A bin
+      # straddling the truncation cannot be cut, so it stops instead.
+      distdata <- drop.beyond.aerial.trunc(distdata, ecsas.air.right.trunc, df.model.nm)
       truncation <-
         list(left = ifelse(nrow(distdata) == 0, 0, min(distdata$distbegin)),
              right = ecsas.air.right.trunc)
