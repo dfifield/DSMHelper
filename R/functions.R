@@ -987,6 +987,24 @@ create.survey.data <- function(raw.dat = NULL,
   if (!"TransectSides" %in% names(raw.dat))
     raw.dat$TransectSides <- rep(NA_real_, nrow(raw.dat))
 
+  # Aerial blind strips (Atlantic-DSM #240, DSMHelper 0.67.0). ECSASconnect
+  # gives an ECSAS aerial watch TotalWidthKm = both sides' full width less each
+  # side's blind strip under the aircraft. The blind is now handled in the
+  # detection function instead: each sighting's range starts at its observer's
+  # blind (refit.per.observer()), and mrds then gives p_i = (integral of g
+  # from the blind to w) / w, a share of the FULL strip. The Horvitz-Thompson
+  # estimate sum(1 / p_i) / area is right only if the area is the full strip
+  # too, so the blind is no longer deducted here: the watch's width becomes
+  # TransectSides x TransFarEdge. Deducting it as well would count the blind
+  # twice and bias density down. ECSAS aerial rows are recognised by
+  # ECSASconnect's LeftTruncPort/LeftTruncStarboard columns; ship and SOMEC
+  # rows are untouched.
+  if (all(c("LeftTruncPort", "LeftTruncStarboard") %in% names(raw.dat))) {
+    aer <- raw.dat$SurveyType %in% "Aerial" & !is.na(raw.dat$TransectSides) &
+      !is.na(raw.dat$TransFarEdge)
+    raw.dat$TotalWidthKm[aer] <- raw.dat$TransectSides[aer] * raw.dat$TransFarEdge[aer] / 1000
+  }
+
 
   # create watches
   message("Creating watches...")
@@ -1272,7 +1290,10 @@ create.survey.data <- function(raw.dat = NULL,
       DistanceCode,
       # Bin edges (m), where the data has them (ECSAS aerial); turned into
       # distbegin/distend below and then dropped.
-      dplyr::any_of(c("DistBegin", "DistEnd"))
+      dplyr::any_of(c("DistBegin", "DistEnd")),
+      # The sighting observer's blind width (m), ECSAS aerial only; becomes
+      # left_trunc (km) below (Atlantic-DSM #240).
+      dplyr::any_of("BlindWidth")
     ) %>%
     dplyr::mutate(
       Windspeed = dplyr::case_when(
@@ -1292,9 +1313,14 @@ create.survey.data <- function(raw.dat = NULL,
       # The bin edges in km where the data has them (ECSAS aerial), NA
       # otherwise: ship ddfs use exact distances.
       distbegin = if ("DistBegin" %in% names(.)) DistBegin / 1000 else NA_integer_,
-      distend = if ("DistEnd" %in% names(.)) DistEnd / 1000 else NA_integer_
+      distend = if ("DistEnd" %in% names(.)) DistEnd / 1000 else NA_integer_,
+      # Where this sighting's observer's view starts (km): the edge of their
+      # blind strip under the aircraft. NA for ship rows and for data without
+      # blind widths; the detection function then starts at its left
+      # truncation as before. Used by refit.per.observer().
+      left_trunc = if ("BlindWidth" %in% names(.)) BlindWidth / 1000 else NA_real_
     ) %>%
-    dplyr::select(-dplyr::any_of(c("DistBegin", "DistEnd"))) %>%
+    dplyr::select(-dplyr::any_of(c("DistBegin", "DistEnd", "BlindWidth"))) %>%
     droplevels
 
   # Make sure there's still some left
@@ -2504,6 +2530,147 @@ do.det.fcn.spec <- function(df.spec,
   df.spec
 }
 
+#' Refit a detection function with each sighting's own left truncation
+#'
+#' Aerial observers cannot see a strip under the aircraft, and its width (the
+#' observer's blind) differs between observers and sides. \code{Distance::ds()}
+#' takes one left truncation for every sighting, so the pipeline used to fit
+#' aerial detection functions from 0 (or the smallest bin start), as if the
+#' blind strip had been surveyed and nothing seen there. In a simulation on
+#' PlacBay's survey design that underestimated density by 25-42%
+#' (Atlantic-DSM #240, \code{R/Check_aerial_blind_strip.R}, 2026-12-29).
+#'
+#' mrds can give each observation its own integration range
+#' (\code{meta.data$int.range}, a matrix with one row per observation), but
+#' \code{ds()} cannot pass one. So the candidate is first fitted with
+#' \code{ds()} as before, and then refitted here with \code{mrds::ddf()}: each
+#' sighting's range runs from its observer's blind (\code{left_trunc}, km) to
+#' the truncation distance. Each sighting's likelihood term is then the
+#' integral of g over its bin divided by the integral over its own range.
+#'
+#' \strong{The scale of the fitted p.} With per-observation ranges, mrds's
+#' \code{fitted} values are the integral of g from the sighting's blind to w,
+#' divided by w: a share of the \emph{full} strip (checked against numerical
+#' integration in the simulation script). They are consistent only with an
+#' effort area that also uses the full strip, which is why
+#' \code{\link{create.survey.data}} no longer deducts the blind from an ECSAS
+#' aerial watch's \code{TotalWidthKm}, and why \code{\link{create.strip.ddf}}
+#' gives a strip sighting p = (w - blind) / w.
+#'
+#' \strong{Monotonicity.} mrds refuses monotonicity constraints with more
+#' than one integration range, so key + adjustment candidates are refitted
+#' without them (Dave, 2026-12-29). Whether the refitted g is non-increasing
+#' is checked on a grid and recorded as the \code{"monotone"} attribute,
+#' which \code{\link{run.ddf.model}} writes into the candidate's summary file.
+#'
+#' The refit is started from the \code{ds()} estimates and also cold, and the
+#' one with the higher likelihood is kept (as \code{\link{fit.adjustment.series}}
+#' does for its warm starts).
+#'
+#' @param model A \code{dsmodel} from \code{Distance::ds()}. Its \code{ddf$data}
+#'   must hold binned data (\code{distbegin}, \code{distend}).
+#' @return \code{model} unchanged when its data have no \code{left_trunc}
+#'   column or it is all \code{NA} (ship data, or aerial data without blind
+#'   widths); otherwise \code{model} with \code{$ddf} replaced by the refit,
+#'   \code{$dht} removed (it came from the old fit), and attributes
+#'   \code{"per.observer" = TRUE} and \code{"monotone"}; \code{NULL} when the
+#'   refit fails from both starts.
+#' @export
+refit.per.observer <- function(model) {
+  checkmate::assert_class(model, "dsmodel")
+
+  dat <- model$ddf$data
+  # Nothing to do: ship data, data without blind widths, or a model already
+  # refitted (fit.adjustment.series refits inside its search, and
+  # run.ddf.model must not refit the result a second time).
+  if (isTRUE(attr(model, "per.observer")) || !"left_trunc" %in% names(dat) ||
+      all(is.na(dat$left_trunc)))
+    return(model)
+  if (!all(c("distbegin", "distend") %in% names(dat)))
+    stop("refit.per.observer: per-observer left truncation needs binned data ",
+         "(distbegin, distend).")
+
+  md0 <- model$ddf$meta.data
+  w <- md0$width
+  # Each sighting's range starts at its observer's blind. Two adjustments:
+  # - a sighting with no blind width starts where the ds() fit started
+  #   (its single left truncation), as before;
+  # - the start is never above the sighting's own bin start: ECSASconnect
+  #   rounds a blind-truncated bin start to the metre, so a 35.3 m blind gives
+  #   a bin starting at 35 m, and a range starting inside the bin would make
+  #   the bin's probability exceed the range's.
+  lo <- pmin(dplyr::coalesce(dat$left_trunc, md0$left), dat$distbegin)
+
+  # Fresh meta.data: editing the ds() fit's copy fails (its int.range is a
+  # length-2 vector that mrds then mixes with the matrix). Breaks are every
+  # bin edge in the data, which mrds needs for its goodness-of-fit and plots.
+  meta <- list(binned = TRUE, point = FALSE, width = w, left = 0,
+               breaks = sort(unique(c(0, dat$distbegin, dat$distend, w))),
+               int.range = cbind(lo, w),
+               mono = FALSE, mono.strict = FALSE)
+
+  # The ds() fit stores its model as a deparsed character vector
+  # (c("~", "cds(...)")), so rebuild the formula. Created in globalenv() so
+  # saving the model does not drag this frame along.
+  form <- stats::as.formula(paste(model$ddf$dsmodel, collapse = ""),
+                            env = globalenv())
+
+  # Warm start from the ds() estimates, in the list form mrds wants.
+  ddfobj <- model$ddf$ds$aux$ddfobj
+  init <- list()
+  if (!is.null(ddfobj$shape)) init$shape <- ddfobj$shape$parameters
+  if (!is.null(ddfobj$scale)) init$scale <- ddfobj$scale$parameters
+  if (!is.null(ddfobj$adjustment)) init$adjustment <- ddfobj$adjustment$parameters
+
+  fit <- function(control) {
+    f <- try(suppressMessages(suppressWarnings(
+      mrds::ddf(dsmodel = form, data = dat, method = "ds", meta.data = meta,
+                control = control))), silent = TRUE)
+    if (inherits(f, "try-error") || is.null(f) || f$ds$converge != 0) NULL else f
+  }
+  fits <- Filter(Negate(is.null),
+                 list(fit(list(initial = init)), fit(list())))
+  if (!length(fits)) return(NULL)
+  best <- fits[[which.max(sapply(fits, function(f) f$lnl))]]
+
+  model$ddf <- best
+  model$dht <- NULL
+  attr(model, "per.observer") <- TRUE
+  attr(model, "monotone") <- ddf.is.monotone(best, from = min(lo))
+  model
+}
+
+#' Is a fitted detection function non-increasing in distance?
+#'
+#' Only key + adjustment models can bend upwards; a covariate model (no
+#' adjustment terms) is reported \code{TRUE}. g is evaluated on 200 points
+#' from \code{from} to the truncation distance, and an increase of more than
+#' 1e-6 anywhere counts as non-monotone.
+#'
+#' @param ddf A fitted \code{ds} ddf from mrds.
+#' @param from Distance (km) to start the check at, usually the smallest blind.
+#' @return \code{TRUE}, \code{FALSE}, or \code{NA} if g could not be evaluated.
+#' @export
+ddf.is.monotone <- function(ddf, from = 0) {
+  checkmate::assert_number(from, lower = 0)
+  if (is.null(ddf$ds$aux$ddfobj$adjustment)) return(TRUE)
+  x <- seq(from, ddf$meta.data$width, length.out = 200)
+  # g(x) from mrds's own detection-function evaluator. predict() can't be
+  # used: with per-observation integration ranges it insists on one range per
+  # row of newdata. detfct() evaluates g at each distance using the matching
+  # row of the design matrices, so give it one (identical) row per distance:
+  # a model with adjustment terms has no covariates, so every row is the same.
+  ddfobj <- ddf$ds$aux$ddfobj
+  one <- rep(1, length(x))
+  if (!is.null(ddfobj$scale)) ddfobj$scale$dm <- ddfobj$scale$dm[one, , drop = FALSE]
+  if (!is.null(ddfobj$shape)) ddfobj$shape$dm <- ddfobj$shape$dm[one, , drop = FALSE]
+  ddfobj$xmat <- ddfobj$xmat[one, , drop = FALSE]
+  g <- try(suppressWarnings(mrds:::detfct(x, ddfobj, width = ddf$meta.data$width,
+                                         standardize = TRUE)), silent = TRUE)
+  if (inherits(g, "try-error") || length(g) != length(x) || anyNA(g)) return(NA)
+  all(diff(g) <= 1e-6)
+}
+
 #' Create a strip-transect dummy detection function
 #'
 #' Wraps \code{\link[dsm]{dummy_ddf}} to create a strip-transect detection
@@ -2529,14 +2696,27 @@ create.strip.ddf <- function(distdata, dataset, platform_class) {
       # XXX need to replace calculation of left with info from the aerial
       # transect for each observer??? Since it isn't really the smallest
       # distance if there are obs and it isn't really 0 if there are no obs.
+      # Per-observer blind widths (Atlantic-DSM #240): the effort area is now
+      # the full strip (create.survey.data()), so a strip sighting's p is the
+      # share of the strip its observer could see, (w - blind) / w, not 1.
+      # That gives exactly the old estimate (p = 1 over the strip less the
+      # blinds). Without blind widths the old single left truncation stays.
+      has.blind <- "left_trunc" %in% names(distdata) && nrow(distdata) > 0 &&
+        !all(is.na(distdata$left_trunc))
       df_final <- dsm::dummy_ddf(
         distdata$object %>%
           stringr::str_replace("[a-zA-Z_]+", "") %>%
           as.numeric(),
         distdata$size,
-        left = ifelse(nrow(distdata) == 0, 0, min(distdata$distbegin)),
+        left = if (has.blind || nrow(distdata) == 0) 0 else min(distdata$distbegin),
         width = ecsas.air.right.trunc
       )
+      if (has.blind) {
+        b <- pmin(dplyr::coalesce(distdata$left_trunc, 0), distdata$distbegin)
+        # dummy_ddf() names $fitted by object; dsm::make.data() looks p up by
+        # those names, so keep them.
+        df_final$fitted[] <- (ecsas.air.right.trunc - b) / ecsas.air.right.trunc
+      }
     } else if (platform_class == "Ship") {
       if (!is.numeric(distdata$object)) {
         warning(
@@ -7116,6 +7296,14 @@ run.ddf.model <-
       })
     }
 
+    # Per-observer left truncation for aerial data with blind widths
+    # (Atlantic-DSM #240). A key + adjustment model was already refitted inside
+    # fit.adjustment.series() (so its order search compares refitted fits);
+    # refit.per.observer() returns that one, and ship models, unchanged. A
+    # failed refit counts as a failed fit.
+    if (!inherits(res, "try-error") && !is.null(model) && inherits(model, "dsmodel"))
+      model <- refit.per.observer(model)
+
     # model fitting failed. Create dummy output file to stop model from being
     # attempted again.
     if (inherits(res, "try-error") || is.null(model)) {
@@ -7153,6 +7341,14 @@ run.ddf.model <-
           ), collapse = ", "), "\n"), file = modOutFileConn)
           cat(paste0("Chisquare p: ",  ch$p, "\n"), file = modOutFileConn)
           cat(paste0("Det prob: ", round(summ$ds$average.p, 3), "\n"), file = modOutFileConn)
+          # Per-observer left truncation (Atlantic-DSM #240): p is then a
+          # share of the full strip, blind included; and a key + adjustment
+          # model was fitted without monotonicity constraints.
+          if (isTRUE(attr(model, "per.observer"))) {
+            cat("Per-observer left truncation: yes (p is a share of the full strip)\n",
+                file = modOutFileConn)
+            cat(paste0("Monotone: ", attr(model, "monotone"), "\n"), file = modOutFileConn)
+          }
           # May not exist for unif key model
           if ("average.p.se" %in% names(summ$ds)) {
             cat(paste0("SE(p): ", round(summ$ds$average.p.se, 5), "\n"), file = modOutFileConn)
@@ -7277,7 +7473,10 @@ fit.adjustment.series <- function(data,
              silent = TRUE)
     if (inherits(m, "try-error") || is.null(m) || m$ddf$ds$converge != 0)
       return(NULL)
-    m
+    # Aerial data with blind widths: refit with per-observer left truncation
+    # (Atlantic-DSM #240) here, so the order search compares refitted fits.
+    # NULL (refit failed) counts as a failed order.
+    refit.per.observer(m)
   }
   # Start order k from the order k - 1 fit: same key parameters, the existing
   # adjustment coefficients, and 0 for the new one. Parameter order in $par is
@@ -14215,6 +14414,10 @@ size.sensitivity <- function(cands, cache.file, trim = 0.01,
     out$trim_note <- paste("trimmed refit failed:", if (inherits(m, "error")) conditionMessage(m) else "no convergence")
     return(out)
   }
+  # Fit the trimmed data the way the candidate was fitted: with per-observer
+  # left truncation where the data carry blind widths (Atlantic-DSM #240).
+  m <- refit.per.observer(m)
+  if (is.null(m)) { out$trim_note <- "trimmed per-observer refit failed"; return(out) }
   cs2 <- coef.se(m$ddf)
   fp <- stats::fitted(m$ddf)
   out$size_beta_trim <- cs2[1]; out$size_se_trim <- cs2[2]
@@ -14297,9 +14500,30 @@ ddf.season.fit <- function(ddf, curve.n = 30, curve.max.obs = 1500) {
                    int.range = cbind(rep(a, length.out = k), rep(b, length.out = k)))$fitted
   }
 
+  # Per-observer left truncation (Atlantic-DSM #240, refit.per.observer()):
+  # each observation's range starts at its own blind, lo_i (the first column of
+  # meta.data$int.range). The table is then shown in the survey's own bins:
+  # every bin end in the data (bin ends are never moved by a blind) plus 0,
+  # rather than the many slivers that the blind starts add to the breaks. An
+  # observation's part of a bin starts at max(bin start, lo_i); a bin wholly
+  # inside its blind contributes 0.
+  ir <- ddf$meta.data$int.range
+  per.obs <- is.matrix(ir) && nrow(ir) == n.all
+  lo <- if (per.obs) ir[, 1] else rep(left, n.all)
+  if (per.obs) {
+    br <- sort(unique(c(0, dat$distend)))
+    nb <- length(br) - 1
+  }
+
   # 1. P(bin j | z_i, detected): an n x nb matrix, each row summing to 1. The
-  # bins tile [left, W], so the row sums are the integral over the full range.
-  I <- vapply(seq_len(nb), function(j) int.g(dat, br[j], br[j + 1]), numeric(n.all))
+  # bins tile [left, W] (or [lo_i, W] per observation), so the row sums are the
+  # integral over the observation's whole range.
+  I <- vapply(seq_len(nb), function(j) {
+    a <- pmax(br[j], lo)
+    v <- int.g(dat, a, pmax(br[j + 1], a))
+    v[br[j + 1] <= lo] <- 0
+    v
+  }, numeric(n.all))
   if (n.all == 1) I <- matrix(I, nrow = 1)
   P <- I / rowSums(I)
   # each observation's p over the full range is the same integral (int.g
@@ -14307,8 +14531,10 @@ ddf.season.fit <- function(ddf, curve.n = 30, curve.max.obs = 1500) {
   p.i <- rowSums(I)
 
   # 2. Observed bin of each observation. Binned ds data carry distbegin /
-  # distend; match on distbegin, which is one of the breaks.
-  bin.i <- match(round(dat$distbegin, 10), round(br[-length(br)], 10))
+  # distend; match on distbegin, which is one of the breaks (on distend when
+  # the breaks are the survey's own bins, as a blind can move distbegin).
+  bin.i <- if (per.obs) match(round(dat$distend, 10), round(br[-1], 10)) else
+    match(round(dat$distbegin, 10), round(br[-length(br)], 10))
   if (anyNA(bin.i)) stop("ddf.season.fit: distbegin values that are not bin starts")
 
   # 3. Group by season (or one group "all")
@@ -14529,7 +14755,17 @@ ddf.review.figures <- function(cands, out.dir, cache.file,
   # 1. the overall plot, as plot(model) draws it on the species pages
   png.file(paste0(job$abs, "_df.png"), 4.6, 3.6, function() {
     graphics::par(mar = c(4, 4, 2.2, 1))
-    plot(e$model, main = job$model, cex.main = 0.9)
+    if (isTRUE(attr(e$model, "per.observer"))) {
+      # mrds's plot.ds() fails when each observation has its own integration
+      # range ("int.range[selected, ]: subscript too long", mrds 3.0.1), so a
+      # per-observer fit (Atlantic-DSM #240) is drawn with the per-season
+      # drawer on all observations together, in the survey's own bins: bars
+      # observed, dashed boxes expected, line the population-average g(x).
+      d0 <- e$model$ddf
+      d0$data$Season <- NULL
+      draw.ddf.season.fit(ddf.season.fit(d0), main = job$model)
+    } else
+      plot(e$model, main = job$model, cex.main = 0.9)
   })
   # 2. per-observation p
   png.file(paste0(job$abs, "_p.png"), 4.6, 3.2, function() {
