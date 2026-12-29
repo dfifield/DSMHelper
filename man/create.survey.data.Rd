@@ -14,7 +14,8 @@ create.survey.data(
   create_transects = FALSE,
   intransect.only = TRUE,
   clip.area = NULL,
-  line.clip.types = character(0)
+  line.clip.types = character(0),
+  aerial.right.trunc = NULL
 )
 }
 \arguments{
@@ -55,6 +56,13 @@ is inside it. For ECSAS aerial watches, \code{"Aerial"}: they are short
 start over land and end over water. A watch of such a type with no end
 position is clipped by its start. Default \code{character(0)}: every
 watch by its start position, as before.}
+
+\item{aerial.right.trunc}{Right truncation of ECSAS aerial detection
+functions, km (the caller's \code{ecsas.air.right.trunc}), or
+\code{NULL}. When given, an aerial watch's \code{TotalWidthKm} uses each
+side's far edge or this distance, whichever is nearer, to match
+\code{do.det.fcn()} dropping sightings beyond it (Atlantic-DSM #240).
+\code{NULL} (the default) keeps the far edge, as before 0.68.0.}
 }
 \value{
 Named list with elements \code{distdata}, \code{watches}, and
