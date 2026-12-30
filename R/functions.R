@@ -2656,8 +2656,16 @@ apply.aerial.left.trunc <- function(distdata, trunc,
   # 0.6 m. findInterval() gives the index of the largest break <= distbegin.
   moved <- !is.na(distdata$distbegin) & !is.na(bl) & distdata$distbegin > tol &
     abs(distdata$distbegin - bl) <= 0.0006
-  if (any(moved))
+  if (any(moved)) {
     distdata$distbegin[moved] <- breaks[findInterval(distdata$distbegin[moved] + tol, breaks)]
+    # Binned data carry distance = the bin midpoint, and check.distdata.cols()
+    # stops when they disagree (to half a metre). The old value was the
+    # midpoint of the blind-shortened bin (83 m for 65-100 m), so reset it to
+    # the restored bin's (75 m for 50-100 m). DSMHelper 0.71.1: 0.71.0 left
+    # it, and PlacBay's 50 m run stopped at its first aerial BLKI fit.
+    if ("distance" %in% names(distdata))
+      distdata$distance[moved] <- (distdata$distbegin[moved] + distdata$distend[moved]) / 2
+  }
 
   # 2. Drop bins wholly inside the truncation; stop on one straddling it
   inside <- !is.na(distdata$distend) & distdata$distend <= trunc + tol

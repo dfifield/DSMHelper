@@ -38,6 +38,13 @@ test_that("apply.aerial.left.trunc restores bin starts, drops inner bins, sets t
   expect_equal(out$distend, c(0.1, 0.1, 0.2, 0.5))
   # every range now starts at 50 m, whatever the recorded blind
   expect_true(all(out$left_trunc == 0.05))
+  # a distance column follows the restored bin: the midpoint, as
+  # check.distdata.cols() requires (0.71.1)
+  d$distance <- (d$distbegin + d$distend) / 2
+  out2 <- suppressMessages(apply.aerial.left.trunc(d, 0.05))
+  expect_equal(out2$distance, (out2$distbegin + out2$distend) / 2)
+  expect_no_error(suppressMessages(check.distdata.cols(out2)))
+  d$distance <- NULL
   # NA leaves the data alone (SubProjects without the setting)
   expect_identical(apply.aerial.left.trunc(d, NA_real_), d)
   # a truncation inside a bin cannot be applied
