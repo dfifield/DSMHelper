@@ -29,7 +29,9 @@ A tibble, one row per fitted candidate: \code{species},
 could not be drawn); \code{season_chi}, \code{season_df},
 \code{season_gof_p}; list columns \code{season_p_num} (named per-season
 p; \code{season_p} is collect.ddf.candidates()' text version),
-\code{season_obs} (seasons x bins counts) and \code{breaks}; and
+\code{season_obs} (seasons x bins counts), \code{season_watched}
+(seasons x bins, km of each bin watched; see \code{\link{ddf.season.fit}};
+\code{NULL} from caches written before 0.72.0) and \code{breaks}; and
 \code{fig_note} (the error, if the season fit failed).
 }
 \description{

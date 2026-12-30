@@ -14954,8 +14954,17 @@ draw.ddf.season.fit <- function(sf, main = "", col = "firebrick") {
   W <- max(br) - min(br)
   S <- nrow(sf$obs)
   nr <- ceiling(sqrt(S)); nc <- ceiling(S / nr)
+  # Is any bin watched over less than its nominal width (aerial blinds or a
+  # survey's far edge short of W)? Then the bars are per watched km, and the
+  # plot says so in a line along the bottom, so a reader never has to guess
+  # what was done to the counts (Dave, 2026-12-30).
+  adj <- !is.null(sf$watched) &&
+    any(abs(sf$watched - matrix(wid, nrow = S, ncol = length(wid), byrow = TRUE)) > 1e-6)
+  note <- if (adj)
+    "Bars: count per WATCHED km of bin (blinds, unwatched far edges removed)" else
+    "Bars: count per km of bin width"
   op <- graphics::par(mfrow = c(nr, nc), mar = c(3.6, 3.6, 2.4, 0.8), mgp = c(2.2, 0.7, 0),
-                      oma = c(0, 0, if (nzchar(main)) 1.6 else 0, 0))
+                      oma = c(1.3, 0, if (nzchar(main)) 1.6 else 0, 0))
   on.exit(graphics::par(op))
   # Bar heights on the g(x) scale: count / watched width, times p_s * W / n_s.
   # Why: the expected count in bin j is about g_j * (sum over observations of
@@ -14985,6 +14994,9 @@ draw.ddf.season.fit <- function(sf, main = "", col = "firebrick") {
     graphics::abline(h = 1, col = "grey70", lty = 3)
   }
   if (nzchar(main)) graphics::mtext(main, outer = TRUE, cex = 0.95, font = 2)
+  # the treatment line (see `note` above), along the bottom of the figure
+  graphics::mtext(note, side = 1, outer = TRUE, line = 0.2, cex = 0.7,
+                  col = if (adj) "firebrick4" else "grey30")
   invisible(NULL)
 }
 
@@ -15018,7 +15030,9 @@ draw.ddf.season.fit <- function(sf, main = "", col = "firebrick") {
 #'   could not be drawn); \code{season_chi}, \code{season_df},
 #'   \code{season_gof_p}; list columns \code{season_p_num} (named per-season
 #'   p; \code{season_p} is collect.ddf.candidates()' text version),
-#'   \code{season_obs} (seasons x bins counts) and \code{breaks}; and
+#'   \code{season_obs} (seasons x bins counts), \code{season_watched}
+#'   (seasons x bins, km of each bin watched; see \code{\link{ddf.season.fit}};
+#'   \code{NULL} from caches written before 0.72.0) and \code{breaks}; and
 #'   \code{fig_note} (the error, if the season fit failed).
 #' @examples
 #' \dontrun{
@@ -15078,6 +15092,7 @@ ddf.review.figures <- function(cands, out.dir, cache.file,
                    season_chi = r$season_chi, season_df = r$season_df,
                    season_gof_p = r$season_gof_p, season_p_num = list(r$season_p),
                    season_obs = list(r$season_obs), breaks = list(r$breaks),
+                   season_watched = list(r$season_watched),
                    fig_note = r$note)
   })
   dplyr::bind_rows(out)
@@ -15088,7 +15103,8 @@ ddf.review.figures <- function(cands, out.dir, cache.file,
 # loads what it needs itself and never stops: a failure becomes a note.
 .review.figures.one <- function(job) {
   out <- list(season_chi = NA_real_, season_df = NA_integer_, season_gof_p = NA_real_,
-              season_p = NULL, season_obs = NULL, breaks = NULL, note = "")
+              season_p = NULL, season_obs = NULL, breaks = NULL,
+              season_watched = NULL, note = "")
   # A loaded model does not load its packages: without these namespaces,
   # plot() and predict() would not find the dsmodel / ds methods on a worker.
   requireNamespace("Distance", quietly = TRUE)
@@ -15140,6 +15156,9 @@ ddf.review.figures <- function(cands, out.dir, cache.file,
   out$season_p <- sf$p
   out$season_obs <- sf$obs
   out$breaks <- sf$breaks
+  # watched km of each bin per season (DSMHelper 0.72.0): the review page's
+  # raw-data panel divides by it, as draw.ddf.season.fit() does
+  out$season_watched <- sf$watched
   out
 }
 
