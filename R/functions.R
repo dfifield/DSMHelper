@@ -2671,6 +2671,17 @@ apply.aerial.left.trunc <- function(distdata, trunc,
   inside <- !is.na(distdata$distend) & distdata$distend <= trunc + tol
   straddle <- !is.na(distdata$distbegin) & distdata$distbegin < trunc - tol &
     distdata$distend > trunc + tol
+  # A straddling "bin" wider than any survey bin is a sighting recorded in
+  # transect but with no distance bin (ECSAS code 5: 0-500 m). It could lie
+  # on either side of trunc, so it cannot be kept under a left truncation and
+  # is dropped with the inner bins (DSMHelper 0.72.1: one 2023 Gulls sighting
+  # stopped PlacBay's 50 m run). Any other straddling bin still stops.
+  nobin <- straddle & (distdata$distend - distdata$distbegin) > max(diff(breaks)) + tol
+  if (any(nobin))
+    message(sprintf("%s: dropping %d aerial sighting(s) with no distance bin (%g-%g km), which a left truncation cannot place.",
+                    label, sum(nobin), distdata$distbegin[nobin][1], distdata$distend[nobin][1]))
+  inside <- inside | nobin
+  straddle <- straddle & !nobin
   if (any(straddle))
     stop(sprintf("apply.aerial.left.trunc: %d aerial sighting(s) in %s have a bin straddling the left truncation %g km (e.g. %g-%g km); choose a truncation on a bin edge.",
                  sum(straddle), label, trunc, distdata$distbegin[straddle][1],
