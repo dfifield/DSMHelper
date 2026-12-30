@@ -18,7 +18,10 @@ flag.ddf.candidates(
   season.p.spread = 0.3,
   min.n = 250,
   fishing.species = character(0),
-  term.p.change = 0.02
+  term.p.change = 0.02,
+  se.large = 2,
+  coef.large = 3,
+  p.cv = 0.5
 )
 }
 \arguments{
@@ -67,6 +70,20 @@ left out of the fit (\code{fishingAffectedSpecies}); their ddftypes get
 counts as making no difference (\code{term-no-p}): in average p, any
 season's p, total estimated abundance, and the share of it that shifts
 between segments.}
+
+\item{se.large}{Largest acceptable SE of a key-function parameter, on the
+log scale, for \code{se-large}. The default 2 was set on Placentia Bay's
+1,544 candidates (2026-12-30), whose SEs split into two groups: sound fits
+below about 2, unidentified ones from tens to hundreds of thousands. An
+SE of 2 on a log-scale parameter is a 95\\% interval of about 50 times
+either way.}
+
+\item{coef.large}{Largest acceptable absolute covariate coefficient for
+\code{coef-large}. 3 means a scale changing about 20 times.}
+
+\item{p.cv}{Largest acceptable coefficient of variation of p for
+\code{p-cv}. Placentia Bay's well-determined candidates sit below about
+0.35; 0.5 leaves room for small samples.}
 }
 \value{
 A list: \code{candidates} (\code{cands} with \code{flags}) and
@@ -104,7 +121,17 @@ estimated abundance nor the share of it on each segment by more than
 than \code{min.season.n} observations); \code{weather-pos} (a weather
 covariate - wind speed or the sea-state group - with a positive scale
 coefficient, i.e. birds detected farther away in rougher weather, which is
-implausible) and \code{weather-weak} (its coefficient within 2 SE of 0).
+implausible) and \code{weather-weak} (its coefficient within 2 SE of 0);
+\code{se-na} (the Hessian cannot be inverted, or a key-function parameter
+has no finite SE: some parameter is not identified); \code{se-large} (a
+key-function parameter - hazard-rate shape, scale intercept or a covariate
+coefficient, all on the log scale - has an SE above \code{se.large});
+\code{coef-large} (a covariate coefficient beyond +/- \code{coef.large},
+i.e. the scale changing more than exp(coef.large) times between levels or
+per unit); \code{p-cv} (p's coefficient of variation above \code{p.cv}).
+\code{se-large} is not the same check as \code{p-cv}: a flat, unidentified
+detection curve leaves p near 1 with a small SE while its intercept's SE is
+in the thousands.
 }
 
 Choice flags: \code{no-choice}; \code{not-a-candidate}; \code{no-note}

@@ -191,3 +191,61 @@ test_that("bin1, season-p, sparse-ddftype and fishing-excl flags", {
   expect_match(fl$ddftypes$choice_flags, "sparse-ddftype")
   expect_match(fl$ddftypes$choice_flags, "fishing-excl")
 })
+
+test_that("parameter flags: se-na, se-large, coef-large and p-cv (#207)", {
+  # Four candidates, one per flag, plus one that should raise none of them.
+  # The columns are the ones .review.one.candidate() fills from the inverse
+  # Hessian (se_na, key_se_max, cov_coef_max) and from the summary file (p_cv).
+  cands <- tibble::tibble(
+    species = "COEI", ddftype = "ECSAS_Aerial_F_D",
+    model = c("ok", "singular", "flat", "runaway", "vague.p"),
+    failed = FALSE, AIC = c(100, 101, 100.5, 102, 103), delta_aic = c(0, 1, 0.5, 2, 3),
+    p = 0.5,
+    se_na = c(FALSE, TRUE, FALSE, FALSE, FALSE),
+    # the flat curve: intercept SE in the thousands (PlacBay COEI hn ~ SeaStateGrp)
+    key_se_max = c(0.3, NA, 23244, 0.5, 0.4),
+    cov_coef_max = c(1.0, NA, 2.9, 7.0, NA),
+    p_cv = c(0.1, NA, 0.39, 0.2, 0.9), n = 40)
+  ch <- data.frame(species = "COEI", ddftype = "ECSAS_Aerial_F_D", model = "ok", notes = "")
+  f <- setNames(flag.ddf.candidates(cands, ch)$candidates$flags, cands$model)
+  expect_false(grepl("se-|coef-large|p-cv", f[["ok"]]))
+  expect_match(f[["singular"]], "se-na")
+  # the flat curve's p cv (0.39) passes, which is why se-large exists at all
+  expect_match(f[["flat"]], "se-large")
+  expect_false(grepl("p-cv", f[["flat"]]))
+  expect_false(grepl("coef-large", f[["flat"]]))
+  expect_match(f[["runaway"]], "coef-large")
+  expect_match(f[["vague.p"]], "p-cv")
+  # thresholds are arguments
+  f2 <- setNames(flag.ddf.candidates(cands, ch, se.large = 0.35, p.cv = 1)$candidates$flags,
+                 cands$model)
+  expect_match(f2[["runaway"]], "se-large")
+  expect_false(grepl("p-cv", f2[["vague.p"]]))
+})
+
+test_that("collect.ddf.candidates fills the parameter SE columns from a real fit", {
+  skip_if_not_installed("Distance")
+  library(Distance)
+  set.seed(207)
+  # a hazard-rate fit with one factor covariate, so the shape, the scale
+  # intercept and one coefficient are all checked
+  x <- abs(rnorm(400, sd = 0.1)); x <- x[x <= 0.3]
+  cuts <- c(0, 0.05, 0.1, 0.2, 0.3)
+  bin <- cut(x, cuts, include.lowest = TRUE, labels = FALSE)
+  dat <- data.frame(distbegin = cuts[bin], distend = cuts[bin + 1], object = seq_along(x),
+                    size = 1, SeaStateGrp = factor(sample(c("0-2", "3+"), length(x), TRUE)))
+  res <- withr::local_tempdir()
+  folder <- file.path(res, "COEI", "DF Summaries_ECSAS_Ship_W_D")
+  dir.create(folder, recursive = TRUE)
+  mods <- data.frame(label = "hr.SeaStateGrp", key = "hr", adj = "", form = "~SeaStateGrp",
+                     stringsAsFactors = FALSE)
+  suppressWarnings(run.ddf.model(mods, data = dat, folder = folder, verbose = FALSE,
+                                 truncation = 0.3, max_adjustments = 2))
+  cands <- collect.ddf.candidates(res, list(COEI = list(ECSAS_Ship_W_D = list())))
+  r <- cands[cands$model == "hr.SeaStateGrp", ]
+  expect_false(r$se_na)
+  expect_true(is.finite(r$key_se_max) && r$key_se_max > 0)
+  expect_true(r$key_se_term %in% c("shape", "(Intercept)", "SeaStateGrp3+"))
+  expect_equal(r$cov_coef_term, "SeaStateGrp3+")
+  expect_true(is.finite(r$cov_coef_max))
+})
