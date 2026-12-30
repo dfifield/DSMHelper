@@ -2604,6 +2604,79 @@ drop.beyond.aerial.trunc <- function(distdata, trunc, label = "") {
   distdata[!beyond, , drop = FALSE]
 }
 
+#' Apply one left truncation to every binned aerial sighting
+#'
+#' The alternative to per-observer blinds (Atlantic-DSM #240): every aerial
+#' sighting's range starts at the same distance \code{trunc}, whatever its
+#' observer's recorded blind. Dave doubted the 65 m blind recorded in 2020
+#' and was willing to treat it as 50 m (2026-12-29); the PlacBay blind-strip
+#' simulation put a 50 m left truncation within 3-5% of the true density.
+#'
+#' Three changes, in this order:
+#' \enumerate{
+#'   \item a bin whose start ECSASconnect moved to the observer's blind
+#'     (\code{distbegin} equal to \code{left_trunc} to within a metre's
+#'     rounding) gets its survey bin start back: the largest of
+#'     \code{breaks} not above it (65-100 m becomes 50-100 m);
+#'   \item sightings whose bin ends at or before \code{trunc} are dropped
+#'     (all of 0-50, 28-50, 35-50 and 46-50 m at 0.05 km); a bin straddling
+#'     \code{trunc} cannot be cut and stops instead;
+#'   \item \code{left_trunc} becomes \code{trunc} for every row, so
+#'     \code{\link{refit.per.observer}} gives every sighting the range
+#'     [\code{trunc}, far edge] and \code{\link{create.strip.ddf}} gives a
+#'     strip sighting p = (far edge - \code{trunc}) / w. Effort stays the full
+#'     strip (\code{\link{create.survey.data}}), consistently with both.
+#' }
+#' @param distdata Data frame of sightings with \code{distbegin},
+#'   \code{distend} and \code{left_trunc} (km).
+#' @param trunc Common left truncation, km; \code{NA} returns \code{distdata}
+#'   unchanged.
+#' @param breaks The surveys' own bin edges, km (ECSAS aerial: 0, 0.05, 0.1,
+#'   0.2, 0.3, 0.5).
+#' @param label Name used in messages (the ddf spec).
+#' @return \code{distdata} without the rows inside the truncation, with bin
+#'   starts restored and \code{left_trunc} set to \code{trunc}.
+#' @keywords internal
+apply.aerial.left.trunc <- function(distdata, trunc,
+                                    breaks = c(0, 0.05, 0.1, 0.2, 0.3, 0.5),
+                                    label = "") {
+  checkmate::assert_data_frame(distdata)
+  checkmate::assert_number(trunc, lower = 0, na.ok = TRUE)
+  checkmate::assert_numeric(breaks, lower = 0, sorted = TRUE, min.len = 2)
+  # NA = per-observer blinds as before; nothing to do without rows or bins
+  if (is.na(trunc) || nrow(distdata) == 0 ||
+      !all(c("distbegin", "distend") %in% names(distdata)))
+    return(distdata)
+  tol <- 1e-9
+  bl <- if ("left_trunc" %in% names(distdata)) distdata$left_trunc else
+    rep(NA_real_, nrow(distdata))
+
+  # 1. Restore bin starts that were moved to a blind. ECSASconnect rounds the
+  # moved start to the metre (a 35.3 m blind gives 35 m), so "equal" allows
+  # 0.6 m. findInterval() gives the index of the largest break <= distbegin.
+  moved <- !is.na(distdata$distbegin) & !is.na(bl) & distdata$distbegin > tol &
+    abs(distdata$distbegin - bl) <= 0.0006
+  if (any(moved))
+    distdata$distbegin[moved] <- breaks[findInterval(distdata$distbegin[moved] + tol, breaks)]
+
+  # 2. Drop bins wholly inside the truncation; stop on one straddling it
+  inside <- !is.na(distdata$distend) & distdata$distend <= trunc + tol
+  straddle <- !is.na(distdata$distbegin) & distdata$distbegin < trunc - tol &
+    distdata$distend > trunc + tol
+  if (any(straddle))
+    stop(sprintf("apply.aerial.left.trunc: %d aerial sighting(s) in %s have a bin straddling the left truncation %g km (e.g. %g-%g km); choose a truncation on a bin edge.",
+                 sum(straddle), label, trunc, distdata$distbegin[straddle][1],
+                 distdata$distend[straddle][1]))
+  if (any(inside))
+    message(sprintf("%s: dropping %d aerial sighting(s) inside the left truncation (%g km).",
+                    label, sum(inside), trunc))
+  distdata <- distdata[!inside, , drop = FALSE]
+
+  # 3. Every sighting's range now starts at trunc
+  distdata$left_trunc <- rep(trunc, nrow(distdata))
+  distdata
+}
+
 #' Give a cluster's workers this session's library paths
 #'
 #' Run right after \code{parallel::makeCluster()} and before anything from
@@ -2948,6 +3021,14 @@ do.det.fcn <- function(distdata,
       # the same width in create.survey.data(aerial.right.trunc = ). A bin
       # straddling the truncation cannot be cut, so it stops instead.
       distdata <- drop.beyond.aerial.trunc(distdata, ecsas.air.right.trunc, df.model.nm)
+      # Optional common left truncation in place of per-observer blinds
+      # (DSMHelper 0.71.0, Atlantic-DSM #240). ecsas.air.left.trunc is a
+      # setting like ecsas.air.right.trunc; a SubProject that does not define
+      # it (or sets NA) keeps each observer's own blind. Applied here, before
+      # every path below, so candidates, the final fit, the strip ddf and the
+      # DSM (which takes its observations from the fitted ddf) all agree.
+      distdata <- apply.aerial.left.trunc(
+        distdata, get0("ecsas.air.left.trunc", ifnotfound = NA_real_), label = df.model.nm)
       truncation <-
         list(left = ifelse(nrow(distdata) == 0, 0, min(distdata$distbegin)),
              right = ecsas.air.right.trunc)
@@ -14699,7 +14780,10 @@ size.sensitivity <- function(cands, cache.file, trim = 0.01,
 #'   matrices of counts); \code{n} and \code{p} (per season); \code{chi}
 #'   (per-season chi-square); \code{chi_total}, \code{df} (seasons x (bins - 1)
 #'   minus the number of parameters) and \code{gof_p}; \code{curve_x} and
-#'   \code{curve} (seasons x \code{curve.n} matrix of the season-average g).
+#'   \code{curve} (seasons x \code{curve.n} matrix of the season-average g);
+#'   \code{watched} (seasons x bins, km: the part of each bin inside the
+#'   observations' own integration ranges, averaged over the season's
+#'   observations; the bin width when there are no per-observation ranges).
 #' @examples
 #' \dontrun{
 #' load("AIC_1234.5_hr.Season.RData")   # gives `model`
@@ -14776,11 +14860,25 @@ ddf.season.fit <- function(ddf, curve.n = 30, curve.max.obs = 1500) {
   seasons <- sort(unique(season.i))
   S <- length(seasons)
   obs <- expd <- matrix(0, S, nb, dimnames = list(seasons, sprintf("%g-%g", br[-length(br)], br[-1])))
+  # watched: how much of each bin the season's observations' ranges cover,
+  # averaged over those observations (km; seasons x bins). Without
+  # per-observation ranges it is just each bin's width. With them, a bin
+  # partly inside observers' blinds (0-50 m on PlacBay's aerial surveys: 20 m
+  # of it watched on average for Murres) or beyond a survey's far edge
+  # (300-500 m on the 2019/2020 surveys) was watched less than its nominal
+  # width, and draw.ddf.season.fit() divides by this instead (DSMHelper
+  # 0.71.0; Dave, 2026-12-30: the first aerial bar looked far too short).
+  watched <- obs
+  # overlap of bin j with each observation's own range [lo_i, hi_i], n x nb
+  ov <- vapply(seq_len(nb), function(j) pmax(0, pmin(br[j + 1], hi) - pmax(br[j], lo)),
+               numeric(n.all))
+  if (n.all == 1) ov <- matrix(ov, nrow = 1)
   n.s <- p.s <- chi <- stats::setNames(numeric(S), seasons)
   for (s in seq_len(S)) {
     rows <- which(season.i == seasons[s])
     obs[s, ] <- tabulate(bin.i[rows], nbins = nb)
     expd[s, ] <- colSums(P[rows, , drop = FALSE])
+    watched[s, ] <- colMeans(ov[rows, , drop = FALSE])
     n.s[s] <- length(rows)
     # Horvitz-Thompson average p of the season: n / sum(1/p)
     p.s[s] <- length(rows) / sum(1 / p.i[rows])
@@ -14814,7 +14912,7 @@ ddf.season.fit <- function(ddf, curve.n = 30, curve.max.obs = 1500) {
 
   list(breaks = br, seasons = seasons, obs = obs, expected = expd, n = n.s, p = p.s,
        chi = chi, chi_total = chi.total, df = df, gof_p = gof.p,
-       curve_x = xs, curve = curve)
+       curve_x = xs, curve = curve, watched = watched)
 }
 
 
@@ -14826,6 +14924,10 @@ ddf.season.fit <- function(ddf, curve.n = 30, curve.max.obs = 1500) {
 #' fits that season, the grey bars match the dashed outline. Bars, outline and
 #' curve all enclose the same area, \eqn{p_s (W - left)}, so a season with low
 #' p has short bars because its curve is narrow, not because it has few birds.
+#' Each bar is divided by the part of its bin actually watched (averaged over
+#' the season's sightings), not its nominal width, so a bin partly inside
+#' aerial observers' blinds or beyond a survey's far edge is not drawn short
+#' (DSMHelper 0.71.0); the area statement above then holds only approximately.
 #'
 #' @param sf Output of \code{\link{ddf.season.fit}}.
 #' @param main Overall title, drawn above the panels.
@@ -14847,19 +14949,30 @@ draw.ddf.season.fit <- function(sf, main = "", col = "firebrick") {
   op <- graphics::par(mfrow = c(nr, nc), mar = c(3.6, 3.6, 2.4, 0.8), mgp = c(2.2, 0.7, 0),
                       oma = c(0, 0, if (nzchar(main)) 1.6 else 0, 0))
   on.exit(graphics::par(op))
-  # bar heights on the g(x) scale: count / width, times p_s * W / n_s (see
-  # ddf.season.fit() for why that makes bars and curve enclose the same area)
+  # Bar heights on the g(x) scale: count / watched width, times p_s * W / n_s.
+  # Why: the expected count in bin j is about g_j * (sum over observations of
+  # the part of bin j inside their range) / (W p_s), so g_j is about
+  # count_j * W p_s / (n_s * watched_j). With no per-observation ranges the
+  # watched width is the bin width, and bars and curve enclose the same area
+  # (see ddf.season.fit()). With blinds or per-survey far edges (aerial,
+  # Atlantic-DSM #240/#239) dividing by the nominal width made a bin that
+  # was half inside the blinds look half as tall as it should. Older
+  # ddf.season.fit() results (cached) have no `watched`: use the width.
+  wd <- if (!is.null(sf$watched)) sf$watched else
+    matrix(wid, nrow = S, ncol = length(wid), byrow = TRUE)
   scale <- sf$p * W / sf$n
-  h <- sweep(sweep(sf$obs, 2, wid, "/"), 1, scale, "*")
-  e <- sweep(sweep(sf$expected, 2, wid, "/"), 1, scale, "*")
+  # a bin nobody in the season watched has no height: NA, not drawn
+  h <- sweep(ifelse(wd > 1e-9, sf$obs / wd, NA_real_), 1, scale, "*")
+  e <- sweep(ifelse(wd > 1e-9, sf$expected / wd, NA_real_), 1, scale, "*")
   ymax <- max(1.1, h, e, sf$curve, na.rm = TRUE) * 1.03
   for (s in seq_len(S)) {
     graphics::plot(NA, xlim = range(br), ylim = c(0, ymax), xlab = "Distance (km)", ylab = "g(x)",
                    main = sprintf("%s: n %d, p %.3f, chi2 %.1f (%d df)", rownames(sf$obs)[s],
                                   as.integer(sf$n[s]), sf$p[s], sf$chi[s], length(wid) - 1),
                    cex.main = 0.9)
-    graphics::rect(br[-length(br)], 0, br[-1], h[s, ], col = "grey88", border = "grey55")
-    graphics::rect(br[-length(br)], 0, br[-1], e[s, ], border = col, lwd = 2, lty = 2)
+    ok <- !is.na(h[s, ])
+    graphics::rect(br[-length(br)][ok], 0, br[-1][ok], h[s, ok], col = "grey88", border = "grey55")
+    graphics::rect(br[-length(br)][ok], 0, br[-1][ok], e[s, ok], border = col, lwd = 2, lty = 2)
     graphics::lines(sf$curve_x, sf$curve[s, ], col = col, lwd = 2.2)
     graphics::abline(h = 1, col = "grey70", lty = 3)
   }

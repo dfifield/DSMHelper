@@ -20,7 +20,10 @@ have no Season column); \code{obs} and \code{expected} (seasons x bins
 matrices of counts); \code{n} and \code{p} (per season); \code{chi}
 (per-season chi-square); \code{chi_total}, \code{df} (seasons x (bins - 1)
 minus the number of parameters) and \code{gof_p}; \code{curve_x} and
-\code{curve} (seasons x \code{curve.n} matrix of the season-average g).
+\code{curve} (seasons x \code{curve.n} matrix of the season-average g);
+\code{watched} (seasons x bins, km: the part of each bin inside the
+observations' own integration ranges, averaged over the season's
+observations; the bin width when there are no per-observation ranges).
 }
 \description{
 Splits a fitted binned \code{mrds} detection function's goodness of fit by
