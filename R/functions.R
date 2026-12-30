@@ -14129,6 +14129,8 @@ TOO_FEW_DDF_FILE <- "too_few_detections.txt"
     chi = stats$ChiScores, chi_first_max = NA, nadj = NA_integer_,
     opt_flag = "", n_par = NA_integer_, n_cov = NA_integer_, mono = NA, hr_spike = NA,
     weather_term = "", weather_beta = NA_real_, weather_se = NA_real_,
+    se_na = NA, key_se_max = NA_real_, key_se_term = "",
+    cov_coef_max = NA_real_, cov_coef_term = "",
     n_p_low = NA_integer_, min_p = NA_real_, max_adj_size = NA_real_,
     season_n = "", season_p = "", min_season_n = NA_integer_,
     obs = list(NULL), expected = list(NULL), bins = list(NULL),
@@ -14163,6 +14165,52 @@ TOO_FEW_DDF_FILE <- "too_few_detections.txt"
   row$n_cov <- if (is.null(dm)) 0L else as.integer(ncol(dm) - 1)
   row$hr_spike <- parts$key == "hr" && d$par[1] < sqrt(.Machine$double.eps)
 
+  # Parameter standard errors (Atlantic-DSM #207, Dave 2026-12-30). p's own
+  # coefficient of variation does not catch an unidentified parameter: when
+  # the scale intercept runs off to a huge value the detection curve is flat
+  # across the strip, p sits at 1 whatever the intercept is, and p's SE stays
+  # small while the intercept's SE is in the thousands (PlacBay COEI aerial
+  # flying hn ~ SeaStateGrp: intercept 4.2, SE 23,244). So the parameters are
+  # checked directly.
+  #
+  # The inverse Hessian is mrds's variance-covariance matrix of d$par. solve()
+  # errors on an exactly singular Hessian; a nearly singular one can give
+  # negative diagonals, whose sqrt is NaN. Both mean some parameter is not
+  # identified, and both are reported as se_na.
+  vc <- tryCatch(solve(d$hessian), error = function(e) NULL)
+  se <- if (is.null(vc)) rep(NA_real_, length(d$par)) else
+    suppressWarnings(sqrt(diag(vc)))
+  # Which parameters to check. mrds orders d$par as shape, then scale, then
+  # adjustments (mrds:::getpar(ddfobj, index = TRUE) gives the cumulative
+  # ends). Only the hazard-rate key has a shape parameter (log b), and the
+  # scale part has one parameter per column of its design matrix dm: the
+  # intercept, then one per covariate coefficient. All of those are on the
+  # log scale, so one SE threshold means the same thing for each of them.
+  # Adjustment coefficients are on their own raw scale and are left out.
+  n.shape <- as.integer(parts$key == "hr")
+  n.scale <- if (is.null(dm)) 0L else ncol(dm)
+  key.idx <- seq_len(n.shape + n.scale)
+  # covariate coefficients: the scale columns after the intercept
+  cov.idx <- if (n.scale > 1) n.shape + seq(2, n.scale) else integer(0)
+  # parameter names for the report: mrds's own names are mangled
+  # ("SeaStateGrp3."), so take them from dm where possible
+  par.names <- names(d$par)
+  if (is.null(par.names)) par.names <- paste0("par", seq_along(d$par))
+  if (n.scale > 0) par.names[n.shape + seq_len(n.scale)] <- colnames(dm)
+  if (n.shape > 0) par.names[1] <- "shape"
+  if (length(key.idx)) {
+    row$se_na <- is.null(vc) || any(!is.finite(se[key.idx]))
+    ok.se <- key.idx[is.finite(se[key.idx])]
+    if (length(ok.se)) {
+      k <- ok.se[which.max(se[ok.se])]
+      row$key_se_max <- unname(se[k]); row$key_se_term <- par.names[k]
+    }
+  }
+  if (length(cov.idx)) {
+    k <- cov.idx[which.max(abs(d$par[cov.idx]))]
+    row$cov_coef_max <- abs(unname(d$par[k])); row$cov_coef_term <- par.names[k]
+  }
+
   # Weather covariate (Atlantic-DSM #168): its scale coefficient and SE. mrds
   # names scale coefficients after the model-matrix columns, so a numeric
   # covariate is "Windspeed" and the 2-level factor's non-baseline level is
@@ -14174,8 +14222,8 @@ TOO_FEW_DDF_FILE <- "too_few_detections.txt"
   if (length(w)) {
     row$weather_term <- names(d$par)[w[1]]
     row$weather_beta <- unname(d$par[w[1]])
-    vc <- tryCatch(solve(d$hessian), error = function(e) NULL)
-    if (!is.null(vc)) row$weather_se <- sqrt(diag(vc))[w[1]]
+    # vc and se are the inverse Hessian computed above
+    if (!is.null(vc)) row$weather_se <- unname(se[w[1]])
   }
 
   srch <- attr(m, "adj.search")
@@ -14264,7 +14312,17 @@ TOO_FEW_DDF_FILE <- "too_few_detections.txt"
 #' than \code{min.season.n} observations); \code{weather-pos} (a weather
 #' covariate - wind speed or the sea-state group - with a positive scale
 #' coefficient, i.e. birds detected farther away in rougher weather, which is
-#' implausible) and \code{weather-weak} (its coefficient within 2 SE of 0).
+#' implausible) and \code{weather-weak} (its coefficient within 2 SE of 0);
+#' \code{se-na} (the Hessian cannot be inverted, or a key-function parameter
+#' has no finite SE: some parameter is not identified); \code{se-large} (a
+#' key-function parameter - hazard-rate shape, scale intercept or a covariate
+#' coefficient, all on the log scale - has an SE above \code{se.large});
+#' \code{coef-large} (a covariate coefficient beyond +/- \code{coef.large},
+#' i.e. the scale changing more than exp(coef.large) times between levels or
+#' per unit); \code{p-cv} (p's coefficient of variation above \code{p.cv}).
+#' \code{se-large} is not the same check as \code{p-cv}: a flat, unidentified
+#' detection curve leaves p near 1 with a small SE while its intercept's SE is
+#' in the thousands.
 #'
 #' Choice flags: \code{no-choice}; \code{not-a-candidate}; \code{no-note}
 #' (more than 2 AIC behind the best with an empty note); \code{p-spread} (the
@@ -14300,6 +14358,17 @@ TOO_FEW_DDF_FILE <- "too_few_detections.txt"
 #' @param season.p.spread Relative spread of per-season p (max - min over the
 #'   median) above which \code{season-p} is raised.
 #' @param min.n Observations below which the ddftype is \code{sparse-ddftype}.
+#' @param se.large Largest acceptable SE of a key-function parameter, on the
+#'   log scale, for \code{se-large}. The default 2 was set on Placentia Bay's
+#'   1,544 candidates (2026-12-30), whose SEs split into two groups: sound fits
+#'   below about 2, unidentified ones from tens to hundreds of thousands. An
+#'   SE of 2 on a log-scale parameter is a 95\% interval of about 50 times
+#'   either way.
+#' @param coef.large Largest acceptable absolute covariate coefficient for
+#'   \code{coef-large}. 3 means a scale changing about 20 times.
+#' @param p.cv Largest acceptable coefficient of variation of p for
+#'   \code{p-cv}. Placentia Bay's well-determined candidates sit below about
+#'   0.35; 0.5 leaves room for small samples.
 #' @param fishing.species Species whose fishing-affected observations were
 #'   left out of the fit (\code{fishingAffectedSpecies}); their ddftypes get
 #'   \code{fishing-excl}, a reminder rather than a problem.
@@ -14315,7 +14384,8 @@ flag.ddf.candidates <- function(cands, choices, close.aic = 10, p.outlier = 0.1,
                                 gof.alpha = 0.05, max.par = 3, min.season.n = 20,
                                 p.spread = 0.05, size.p.change = 0.02, bin1.tol = 0.15,
                                 season.p.spread = 0.3, min.n = 250,
-                                fishing.species = character(0), term.p.change = 0.02) {
+                                fishing.species = character(0), term.p.change = 0.02,
+                                se.large = 2, coef.large = 3, p.cv = 0.5) {
   checkmate::assert_data_frame(cands, min.rows = 1)
   checkmate::assert_names(names(cands), must.include = c("species", "ddftype", "model",
                                                           "failed", "AIC", "delta_aic", "p"))
@@ -14361,6 +14431,11 @@ flag.ddf.candidates <- function(cands, choices, close.aic = 10, p.outlier = 0.1,
     # weather checks (#168): columns from collect.ddf.candidates()
     flag(get("weather_beta", NA) > 0, "weather-pos"),
     flag(abs(get("weather_beta", NA)) < 2 * get("weather_se", NA), "weather-weak"),
+    # parameter checks (#207): columns from collect.ddf.candidates()
+    flag(get("se_na", NA), "se-na"),
+    flag(get("key_se_max", NA) > se.large, "se-large"),
+    flag(get("cov_coef_max", NA) > coef.large, "coef-large"),
+    flag(get("p_cv", NA) > p.cv, "p-cv"),
     # size checks: columns from size.sensitivity(), when joined in
     flag(get("size_beta", NA) < 0, "size-neg"),
     flag(abs(get("size_beta", NA)) < 2 * get("size_se", NA), "size-weak"),
