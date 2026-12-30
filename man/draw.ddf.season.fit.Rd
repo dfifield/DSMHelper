@@ -23,6 +23,10 @@ outline) and the season-average detection function (line). If the model
 fits that season, the grey bars match the dashed outline. Bars, outline and
 curve all enclose the same area, \eqn{p_s (W - left)}, so a season with low
 p has short bars because its curve is narrow, not because it has few birds.
+Each bar is divided by the part of its bin actually watched (averaged over
+the season's sightings), not its nominal width, so a bin partly inside
+aerial observers' blinds or beyond a survey's far edge is not drawn short
+(DSMHelper 0.71.0); the area statement above then holds only approximately.
 }
 \examples{
 \dontrun{
