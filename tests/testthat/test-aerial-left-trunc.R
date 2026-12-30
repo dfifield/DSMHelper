@@ -47,6 +47,9 @@ test_that("apply.aerial.left.trunc restores bin starts, drops inner bins, sets t
   d$distance <- NULL
   # NA leaves the data alone (SubProjects without the setting)
   expect_identical(apply.aerial.left.trunc(d, NA_real_), d)
+  # a no-bin sighting (0-500 m) is dropped, not stopped on (0.72.1)
+  nb <- rbind(d, data.frame(distbegin = 0, distend = 0.5, left_trunc = 0.035))
+  expect_equal(nrow(suppressMessages(apply.aerial.left.trunc(nb, 0.05))), 4)
   # a truncation inside a bin cannot be applied
   expect_error(apply.aerial.left.trunc(d, 0.075), "straddling")
 })
